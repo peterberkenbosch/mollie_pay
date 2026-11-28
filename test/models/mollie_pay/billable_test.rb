@@ -982,47 +982,38 @@ module MolliePay
         winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race")
         fake_mollie_customer(id: "cst_race")
       end
-      deleted = []
 
-      customer = Mollie::Customer.stub(:create, fake_create) do
-        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) { org.mollie_customer! }
-      end
+      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
 
       assert_equal winner, customer
       assert_equal 1, MolliePay::Customer.where(owner: org).count
-      assert_empty deleted
+      assert_no_enqueued_jobs only: DeleteMollieCustomerJob
     end
 
-    test "mollie_customer! returns the customer a concurrent call saved first and deletes its own at Mollie" do
+    test "mollie_customer! returns the customer a concurrent call saved first and has its own deleted at Mollie" do
       org = Organization.create!(name: "Race Org", email: "race@org.nl")
       winner = nil
       fake_create = lambda do |**|
         winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race_first")
         fake_mollie_customer(id: "cst_race_second")
       end
-      deleted = []
 
-      customer = Mollie::Customer.stub(:create, fake_create) do
-        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) { org.mollie_customer! }
-      end
+      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
 
       assert_equal winner, customer
       assert_equal 1, MolliePay::Customer.where(owner: org).count
-      assert_equal [ "cst_race_second" ], deleted
+      assert_enqueued_with job: DeleteMollieCustomerJob, args: [ "cst_race_second" ]
     end
 
     test "mollie_customer! still raises when the Mollie id belongs to another owner's customer" do
       org = Organization.create!(name: "Race Org", email: "race@org.nl")
       MolliePay::Customer.create!(owner: Organization.create!(name: "Other Org"), mollie_id: "cst_taken")
-      deleted = []
 
       Mollie::Customer.stub(:create, fake_mollie_customer(id: "cst_taken")) do
-        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) do
-          assert_raises(ActiveRecord::RecordInvalid) { org.mollie_customer! }
-        end
+        assert_raises(ActiveRecord::RecordInvalid) { org.mollie_customer! }
       end
       assert_nil org.reload.mollie_customer
-      assert_empty deleted
+      assert_no_enqueued_jobs only: DeleteMollieCustomerJob
     end
 
     test "on_mollie_* hooks are defined and callable" do

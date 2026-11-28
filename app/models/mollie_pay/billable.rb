@@ -372,8 +372,9 @@ module MolliePay
     end
 
     # Two calls that both find no customer each create one at Mollie. The call
-    # that saves second returns the customer the first one saved and deletes
-    # its own at Mollie, so the owner is left with one customer there.
+    # that saves second returns the customer the first one saved and has its
+    # own deleted at Mollie by a job, so the owner is left with one customer
+    # there even when that delete has to be retried.
     def create_mollie_customer_on_mollie
       mc = Mollie::Customer.create(
         name:            respond_to?(:name)  ? name  : nil,
@@ -383,7 +384,7 @@ module MolliePay
       create_mollie_customer!(mollie_id: mc.id)
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotUnique
       customer = reload_mollie_customer || raise
-      Mollie::Customer.delete(mc.id) unless customer.mollie_id == mc.id
+      DeleteMollieCustomerJob.perform_later(mc.id) unless customer.mollie_id == mc.id
       customer
     end
 
