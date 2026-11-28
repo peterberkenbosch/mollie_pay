@@ -957,21 +957,22 @@ module MolliePay
       assert_match(/\A[0-9a-f-]{36}\z/, received_args[:idempotency_key])
     end
 
-    test "customer creation sends Mollie the same idempotency key for the same owner, so Mollie creates one customer" do
-      org   = Organization.create!(name: "Race Org", email: "race@org.nl")
-      other = Organization.create!(name: "Race Org", email: "race@org.nl")
-      keys  = []
-      fake_create = ->(**args) { keys << args[:idempotency_key]; fake_mollie_customer }
+    test "a customer created again after a deletion is sent a new idempotency key, so Mollie creates a new customer" do
+      org  = Organization.create!(name: "Again Org", email: "again@org.nl")
+      keys = []
+      fake_create = ->(**args) { keys << args[:idempotency_key]; fake_mollie_customer(id: "cst_again_#{keys.size}") }
 
       Mollie::Customer.stub(:create, fake_create) do
-        Organization.find(org.id).mollie_customer!
-        MolliePay::Customer.where(owner: org).delete_all
-        Organization.find(org.id).mollie_customer!
-        other.mollie_customer!
+        Mollie::Customer.stub(:delete, nil) do
+          org.mollie_customer!
+          org.mollie_delete_customer
+          Organization.find(org.id).mollie_customer!
+        end
       end
 
-      assert_equal keys[0], keys[1]
-      assert_not_equal keys[0], keys[2]
+      assert_equal 2, keys.size
+      assert_not_equal keys[0], keys[1]
+      assert_equal "cst_again_2", org.reload.mollie_customer.mollie_id
     end
 
     test "mollie_customer! returns the customer a concurrent call saved first" do
@@ -981,35 +982,47 @@ module MolliePay
         winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race")
         fake_mollie_customer(id: "cst_race")
       end
+      deleted = []
 
-      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
+      customer = Mollie::Customer.stub(:create, fake_create) do
+        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) { org.mollie_customer! }
+      end
 
       assert_equal winner, customer
       assert_equal 1, MolliePay::Customer.where(owner: org).count
+      assert_empty deleted
     end
 
-    test "mollie_customer! returns the customer a concurrent call saved first under another Mollie id" do
+    test "mollie_customer! returns the customer a concurrent call saved first and deletes its own at Mollie" do
       org = Organization.create!(name: "Race Org", email: "race@org.nl")
       winner = nil
       fake_create = lambda do |**|
         winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race_first")
         fake_mollie_customer(id: "cst_race_second")
       end
+      deleted = []
 
-      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
+      customer = Mollie::Customer.stub(:create, fake_create) do
+        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) { org.mollie_customer! }
+      end
 
       assert_equal winner, customer
       assert_equal 1, MolliePay::Customer.where(owner: org).count
+      assert_equal [ "cst_race_second" ], deleted
     end
 
     test "mollie_customer! still raises when the Mollie id belongs to another owner's customer" do
       org = Organization.create!(name: "Race Org", email: "race@org.nl")
       MolliePay::Customer.create!(owner: Organization.create!(name: "Other Org"), mollie_id: "cst_taken")
+      deleted = []
 
       Mollie::Customer.stub(:create, fake_mollie_customer(id: "cst_taken")) do
-        assert_raises(ActiveRecord::RecordInvalid) { org.mollie_customer! }
+        Mollie::Customer.stub(:delete, ->(id) { deleted << id }) do
+          assert_raises(ActiveRecord::RecordInvalid) { org.mollie_customer! }
+        end
       end
       assert_nil org.reload.mollie_customer
+      assert_empty deleted
     end
 
     test "on_mollie_* hooks are defined and callable" do
