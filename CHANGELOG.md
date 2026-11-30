@@ -19,6 +19,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- Two calls that create an owner's Mollie customer at the same time no longer
+  leave two customers at Mollie or raise. The call that saves second returns
+  the customer the first one saved, and `MolliePay::DeleteMollieCustomerJob`
+  deletes the one it created at Mollie, retrying when Mollie fails.
 - `mollie_revoke_mandate` raises `MolliePay::Error` when the mandate belongs to
   another customer, before calling Mollie, as the payment methods already do.
 - `mollie_mark_invoice_paid` raises `MolliePay::Error` when the invoice belongs
