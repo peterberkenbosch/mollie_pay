@@ -19,6 +19,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- `SalesInvoice#mollie_amount` returns `nil` for an invoice without an amount
+  or currency, such as a draft. It raised `ArgumentError` for a missing amount
+  and returned a hash with a `nil` currency for a missing currency.
 - `mollie_customer!` creates a new Mollie customer after `mollie_delete_customer`
   on the same owner object. Before, it returned the customer just deleted.
 - Two calls that create an owner's Mollie customer at the same time no longer
