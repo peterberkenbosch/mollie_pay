@@ -1220,6 +1220,19 @@ module MolliePay
       assert_nil @org.reload.mollie_customer
     end
 
+    test "mollie_customer! creates a new customer after mollie_delete_customer on the same owner" do
+      Mollie::Customer.stub(:delete, nil) do
+        @org.mollie_delete_customer
+      end
+
+      customer = Mollie::Customer.stub(:create, fake_mollie_customer(id: "cst_after_delete")) do
+        @org.mollie_customer!
+      end
+
+      assert_equal "cst_after_delete", customer.mollie_id
+      assert_equal customer, @org.reload.mollie_customer
+    end
+
     test "mollie_delete_customer cascades destroy to associated records" do
       customer = @org.mollie_customer
       payment_count = customer.payments.count
