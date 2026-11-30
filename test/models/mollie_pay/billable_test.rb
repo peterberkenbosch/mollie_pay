@@ -957,6 +957,65 @@ module MolliePay
       assert_match(/\A[0-9a-f-]{36}\z/, received_args[:idempotency_key])
     end
 
+    test "a customer created again after a deletion is sent a new idempotency key, so Mollie creates a new customer" do
+      org  = Organization.create!(name: "Again Org", email: "again@org.nl")
+      keys = []
+      fake_create = ->(**args) { keys << args[:idempotency_key]; fake_mollie_customer(id: "cst_again_#{keys.size}") }
+
+      Mollie::Customer.stub(:create, fake_create) do
+        Mollie::Customer.stub(:delete, nil) do
+          org.mollie_customer!
+          org.mollie_delete_customer
+          Organization.find(org.id).mollie_customer!
+        end
+      end
+
+      assert_equal 2, keys.size
+      assert_not_equal keys[0], keys[1]
+      assert_equal "cst_again_2", org.reload.mollie_customer.mollie_id
+    end
+
+    test "mollie_customer! returns the customer a concurrent call saved first" do
+      org = Organization.create!(name: "Race Org", email: "race@org.nl")
+      winner = nil
+      fake_create = lambda do |**|
+        winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race")
+        fake_mollie_customer(id: "cst_race")
+      end
+
+      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
+
+      assert_equal winner, customer
+      assert_equal 1, MolliePay::Customer.where(owner: org).count
+      assert_no_enqueued_jobs only: DeleteMollieCustomerJob
+    end
+
+    test "mollie_customer! returns the customer a concurrent call saved first and has its own deleted at Mollie" do
+      org = Organization.create!(name: "Race Org", email: "race@org.nl")
+      winner = nil
+      fake_create = lambda do |**|
+        winner = MolliePay::Customer.create!(owner: Organization.find(org.id), mollie_id: "cst_race_first")
+        fake_mollie_customer(id: "cst_race_second")
+      end
+
+      customer = Mollie::Customer.stub(:create, fake_create) { org.mollie_customer! }
+
+      assert_equal winner, customer
+      assert_equal 1, MolliePay::Customer.where(owner: org).count
+      assert_enqueued_with job: DeleteMollieCustomerJob, args: [ "cst_race_second" ]
+    end
+
+    test "mollie_customer! still raises when the Mollie id belongs to another owner's customer" do
+      org = Organization.create!(name: "Race Org", email: "race@org.nl")
+      MolliePay::Customer.create!(owner: Organization.create!(name: "Other Org"), mollie_id: "cst_taken")
+
+      Mollie::Customer.stub(:create, fake_mollie_customer(id: "cst_taken")) do
+        assert_raises(ActiveRecord::RecordInvalid) { org.mollie_customer! }
+      end
+      assert_nil org.reload.mollie_customer
+      assert_no_enqueued_jobs only: DeleteMollieCustomerJob
+    end
+
     test "on_mollie_* hooks are defined and callable" do
       payment      = mollie_pay_payments(:acme_first)
       subscription = mollie_pay_subscriptions(:acme_monthly)
