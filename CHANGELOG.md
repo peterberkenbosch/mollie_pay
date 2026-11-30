@@ -19,6 +19,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- `mollie_customer!` creates a new Mollie customer after `mollie_delete_customer`
+  on the same owner object. Before, it returned the customer just deleted.
 - Two calls that create an owner's Mollie customer at the same time no longer
   leave two customers at Mollie or raise. The call that saves second returns
   the customer the first one saved, and `MolliePay::DeleteMollieCustomerJob`
