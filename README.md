@@ -210,10 +210,17 @@ MolliePay.payment_method("ideal")                # single method details
 ### Sales Invoices (beta)
 
 Create, retrieve, and manage sales invoices through Mollie's Sales Invoices API.
-No local model is stored — all data lives on Mollie's side.
+`mollie_create_sales_invoice` creates the invoice at Mollie and stores a local
+`MolliePay::SalesInvoice` with its status, amount, currency, invoice number,
+recipient identifier, memo, and issued, paid and due dates.
+`mollie_mark_invoice_paid` marks an issued invoice paid at Mollie and on the
+local record. The local record does not yet follow a status change made at
+Mollie, such as the customer paying the invoice, because next-gen webhook
+events are only logged so far. `invoice.mollie_record` fetches the full,
+current invoice from Mollie.
 
 ```ruby
-# Create a draft invoice
+# Create a draft invoice (returns a MolliePay::SalesInvoice)
 invoice = current_organization.mollie_create_sales_invoice(
   lines: [{ description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") }]
 )
@@ -226,17 +233,23 @@ invoice = current_organization.mollie_create_sales_invoice(
 )
 
 # With explicit recipient (overrides auto-populated fields)
-invoice = MolliePay.create_sales_invoice(
-  status: "draft",
+invoice = current_organization.mollie_create_sales_invoice(
   recipient: { type: "business", organization_name: "Acme B.V.", email: "billing@acme.nl" },
   lines: [{ description: "Consulting", quantity: 10, vat_rate: "21.00", unit_price: BigDecimal("150.00") }],
   payment_term: "30 days",
   memo: "Thank you for your business!"
 )
 
-# Retrieve, list, update, delete
-invoice = MolliePay.sales_invoice("invoice_abc123")
-invoices = MolliePay.sales_invoices
+# Local records
+current_organization.mollie_sales_invoices          # ActiveRecord relation
+current_organization.mollie_sales_invoices.issued   # also .draft, .paid, .overdue
+current_organization.mollie_mark_invoice_paid(invoice)
+invoice.mollie_record                               # => Mollie::SalesInvoice
+
+# Straight to Mollie: these return Mollie::SalesInvoice objects and do not
+# create or change a local record
+mollie_si = MolliePay.sales_invoice("invoice_abc123")
+mollie_sis = MolliePay.sales_invoices
 MolliePay.update_sales_invoice("invoice_abc123", memo: "Updated memo")
 MolliePay.delete_sales_invoice("invoice_abc123")  # draft only
 ```
