@@ -52,8 +52,11 @@ module MolliePay
     def mollie_delete_customer
       raise MolliePay::Error, "No Mollie customer exists" if mollie_customer.nil?
 
-      Mollie::Customer.delete(mollie_customer.mollie_id)
-      mollie_customer.destroy!
+      customer = mollie_customer
+      Mollie::Customer.delete(customer.mollie_id)
+      customer.destroy!
+      reset_mollie_customer
+      customer
     end
 
     # === Payments ===

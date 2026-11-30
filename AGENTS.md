@@ -108,6 +108,16 @@ to `find_by!`, matching the existing `Subscription.record_from_mollie` pattern.
 This handles the case where two concurrent jobs for the same `mollie_id` both
 try to create a new record simultaneously.
 
+**Concurrent customer creation:** two `mollie_customer!` calls for one owner can
+both find no customer and each create one at Mollie. The call whose insert loses
+rescues `RecordInvalid`/`RecordNotUnique`, returns the saved customer, and
+enqueues `DeleteMollieCustomerJob` with the id of the customer it created. The
+job deletes that customer at Mollie, retries with polynomial backoff (5
+attempts) and discards a Mollie 404. Its argument is the only record of that
+id. Each call sends a random idempotency key: a key derived from the owner made
+Mollie replay a deleted customer's id within the hour. No lock is held across
+the Mollie call (see #137).
+
 ---
 
 ## Models
