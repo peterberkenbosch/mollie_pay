@@ -243,8 +243,9 @@ invoice = current_organization.mollie_create_sales_invoice(
 # Local records
 current_organization.mollie_sales_invoices          # ActiveRecord relation
 current_organization.mollie_sales_invoices.issued   # also .draft, .paid, .overdue
-current_organization.mollie_mark_invoice_paid(invoice)
-invoice.mollie_record                               # => Mollie::SalesInvoice
+issued = current_organization.mollie_sales_invoices.issued.first
+current_organization.mollie_mark_invoice_paid(issued) # issued invoices only
+issued.mollie_record                                # => Mollie::SalesInvoice
 
 # Straight to Mollie: these return Mollie::SalesInvoice objects and do not
 # create or change a local record
