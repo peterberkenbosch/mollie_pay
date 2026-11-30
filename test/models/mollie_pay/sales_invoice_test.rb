@@ -257,10 +257,10 @@ module MolliePay
       assert_equal expected, invoice.mollie_amount
     end
 
-    test "mollie_amount is nil for an invoice without an amount" do
+    test "mollie_amount is nil for an invoice with a currency but no amount" do
       invoice = mollie_pay_sales_invoices(:acme_draft)
       invoice.amount = nil
-      invoice.currency = nil
+      invoice.currency = "EUR"
 
       assert_nil invoice.mollie_amount
     end
