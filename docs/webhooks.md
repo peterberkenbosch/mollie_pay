@@ -161,7 +161,8 @@ POST /mollie_pay/webhook_events     (from Mollie, with X-Mollie-Signature header
   → 404 if no signing secret is configured
   → verify HMAC-SHA256 signature
   → parse JSON event payload
-  → validate required fields (id, type)
+  → 422 unless the body is an object with resource "event" and string
+    id, type and entityId (any type is accepted, known or not)
   → ProcessWebhookEventJob.perform_later(event)
   → head :ok
 ```

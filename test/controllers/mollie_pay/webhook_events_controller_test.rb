@@ -114,6 +114,54 @@ module MolliePay
       assert_response :unprocessable_entity
     end
 
+    test "rejects an event missing entityId" do
+      assert_no_enqueued_jobs do
+        post_signed_payload(resource: "event", id: "whe_test1", type: "sales-invoice.paid")
+      end
+
+      assert_response :unprocessable_entity
+    end
+
+    test "rejects an event with a blank entityId" do
+      assert_no_enqueued_jobs do
+        post_signed_payload(resource: "event", id: "whe_test1", type: "sales-invoice.paid", entityId: "")
+      end
+
+      assert_response :unprocessable_entity
+    end
+
+    test "rejects a payload whose resource is not event" do
+      assert_no_enqueued_jobs do
+        post_signed_payload(resource: "payment", id: "whe_test1", type: "sales-invoice.paid", entityId: "invoice_1")
+      end
+
+      assert_response :unprocessable_entity
+    end
+
+    test "rejects a payload missing resource" do
+      assert_no_enqueued_jobs do
+        post_signed_payload(id: "whe_test1", type: "sales-invoice.paid", entityId: "invoice_1")
+      end
+
+      assert_response :unprocessable_entity
+    end
+
+    test "rejects an event whose fields are not strings" do
+      assert_no_enqueued_jobs do
+        post_signed_payload(resource: "event", id: { nested: true }, type: "sales-invoice.paid", entityId: [ "invoice_1" ])
+      end
+
+      assert_response :unprocessable_entity
+    end
+
+    test "rejects a signed JSON body that is not an object" do
+      assert_no_enqueued_jobs do
+        post_signed_payload([ { resource: "event", id: "whe_test1", type: "sales-invoice.paid", entityId: "invoice_1" } ])
+      end
+
+      assert_response :unprocessable_entity
+    end
+
     test "accepts unknown event types" do
       assert_enqueued_with(job: ProcessWebhookEventJob) do
         post_signed_webhook_event(event_type: "future.unknown-event", entity_id: "entity_1")
@@ -163,5 +211,16 @@ module MolliePay
 
       assert_response :not_found
     end
+
+    private
+
+      def post_signed_payload(body)
+        payload = body.to_json
+        signature = "sha256=#{OpenSSL::HMAC.hexdigest('SHA256', WEBHOOK_TEST_SECRET, payload)}"
+
+        post mollie_pay.webhook_events_path,
+          params: payload,
+          headers: { "CONTENT_TYPE" => "application/json", "HTTP_X_MOLLIE_SIGNATURE" => signature }
+      end
   end
 end
