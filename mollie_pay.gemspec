@@ -20,8 +20,10 @@ Gem::Specification.new do |spec|
   spec.metadata["homepage_uri"] = spec.homepage
   spec.metadata["source_code_uri"] = "https://github.com/peterberkenbosch/mollie_pay"
 
+  # The guides the README links to. Plans, solutions and RELEASING.md stay out.
   spec.files = Dir.chdir(File.expand_path(__dir__)) do
-    Dir["{app,config,db,lib}/**/*", "MIT-LICENSE", "Rakefile", "README.md"]
+    Dir["{app,config,db,lib}/**/*", "MIT-LICENSE", "Rakefile", "README.md",
+        "docs/{api,mandates,request-signing,testing,tutorial,webhooks}.md"]
   end
 
   spec.add_dependency "rails", ">= 8.1.2"
