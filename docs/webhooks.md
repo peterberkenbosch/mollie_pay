@@ -108,7 +108,7 @@ config.active_job.queue_adapter = :solid_queue # or :sidekiq, :good_job, etc.
 Webhook jobs are enqueued on the `:default` queue. Processing includes:
 
 - **Retry policy:** polynomial backoff, up to 5 attempts on Mollie API and database errors
-- **Discard policy:** Mollie 404s and locally unknown subscription/refund IDs are discarded immediately
+- **Discard policy:** Mollie 404s and locally unknown subscription/refund IDs are discarded immediately, as are next-gen sales invoice events for an invoice with no local record
 - **Idempotency:** `record_from_mollie` uses `find_or_initialize_by` — safe to process the same webhook multiple times
 - **Hooks:** each `on_mollie_*` hook runs in `NotifyBillableJob` on the `:default` queue, with its own retries (polynomial backoff, up to 5 attempts)
 - **Pending mandates:** when a first payment is paid while its mandate is still `pending`, `RefreshPendingMandateJob` re-fetches the mandate with polynomial backoff, for up to 10 attempts over roughly four hours, until Mollie reports it `valid` or `invalid`
@@ -165,7 +165,19 @@ POST /mollie_pay/webhook_events     (from Mollie, with X-Mollie-Signature header
     id, type and entityId (any type is accepted, known or not)
   → ProcessWebhookEventJob.perform_later(event)
   → head :ok
+
+ProcessWebhookEventJob#perform(event)
+  → sales-invoice.* → find the local SalesInvoice by entityId
+      → none: log and discard (the invoice was not created through the engine)
+      → fetch the invoice from Mollie, SalesInvoice.record_from_mollie
+      → on_mollie_sales_invoice_issued / _paid hooks fire only on a status change
+  → any other type: log and ignore
+  → on failure: retries with polynomial backoff (5 attempts), discards Mollie 404s
 ```
+
+Subscribe the webhook to the `sales-invoice.*` events to keep local invoices in
+sync. Payment and refund events are ignored: the engine syncs those through
+classic webhooks, which Mollie still recommends for payment updates.
 
 ### Event payload
 
@@ -189,10 +201,10 @@ Both endpoints are active simultaneously:
 | Endpoint | Payload | Verification | Events |
 |----------|---------|-------------|--------|
 | `POST /mollie_pay/webhooks` | Resource ID only | API key (implicit) | Payment, subscription, refund status changes |
-| `POST /mollie_pay/webhook_events` | Full event JSON | HMAC signature | Sales invoices, payment links, future types |
+| `POST /mollie_pay/webhook_events` | Full event JSON | HMAC signature | Sales invoices (other event types are logged and ignored) |
 
-Classic webhooks are **not** deprecated. Payment and subscription status changes
-are currently only available via classic webhooks.
+Classic webhooks are **not** deprecated. The engine syncs payments,
+subscriptions and refunds only from classic webhooks.
 
 ## Rate limiting
 

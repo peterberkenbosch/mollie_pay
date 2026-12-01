@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
+- Next-gen `sales-invoice.*` webhook events update the local
+  `MolliePay::SalesInvoice`: `ProcessWebhookEventJob` fetches the invoice from
+  Mollie and records it, so `on_mollie_sales_invoice_issued` and
+  `on_mollie_sales_invoice_paid` fire when the status changes at Mollie. An
+  event for an invoice with no local record is logged and discarded. Other
+  event types are still logged and ignored.
 - Request signing. Set `request_signing_key` to an Ed25519 private key (PEM)
   and every request the engine sends to Mollie carries `X-Client-Signature`
   and `X-Client-Signed-At`, as Mollie requires once a public key is registered
@@ -19,6 +25,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- `SalesInvoice.record_from_mollie` keeps `issued_at` and `paid_at` once set,
+  as `Payment` does. A response fetched before the invoice was paid but saved
+  after it no longer clears `paid_at`.
 - The next-gen webhook endpoint answers `422` to an event without `resource`
   `"event"` or without a string `entityId`, as well as without `id` or `type`,
   and enqueues nothing. A signed JSON body that is not an object also gets
