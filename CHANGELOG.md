@@ -19,6 +19,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- The next-gen webhook endpoint answers `422` to an event without `resource`
+  `"event"` or without a string `entityId`, as well as without `id` or `type`,
+  and enqueues nothing. A signed JSON body that is not an object also gets
+  `422` instead of raising.
 - `SalesInvoice#mollie_amount` returns `nil` for an invoice without an amount
   or currency, such as a draft. It raised `ArgumentError` for a missing amount
   and returned a hash with a `nil` currency for a missing currency.

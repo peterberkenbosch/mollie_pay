@@ -14,7 +14,7 @@ module MolliePay
 
       event = JSON.parse(raw_body)
 
-      if event["id"].present? && event["type"].present?
+      if valid_event?(event)
         ProcessWebhookEventJob.perform_later(event)
         head :ok
       else
@@ -39,6 +39,15 @@ module MolliePay
           request.headers["X-Mollie-Signature"],
           MolliePay.configuration.webhook_signing_secrets
         )
+      end
+
+      # Mollie's event object always has resource "event" and an id, type and
+      # entityId. The type is not checked against a list, so an event type
+      # Mollie adds later is still accepted.
+      def valid_event?(event)
+        event.is_a?(Hash) &&
+          event["resource"] == "event" &&
+          event.values_at("id", "type", "entityId").all? { |value| value.is_a?(String) && value.present? }
       end
   end
 end
