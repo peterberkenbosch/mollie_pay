@@ -360,7 +360,7 @@ See [docs/testing.md](docs/testing.md) for the full helper reference.
 - [Request signing](docs/request-signing.md) — generating the key pair, storing the private key, verifying, rotating
 - [Mandates](docs/mandates.md) — SEPA DD mandate consent, compliance, web signature collection
 - [Testing](docs/testing.md) — stub helpers and WebMock helpers
-- [Releasing](docs/RELEASING.md) — release process
+- [Releasing](https://github.com/peterberkenbosch/mollie_pay/blob/master/docs/RELEASING.md) — release process
 
 ## Requirements
 
