@@ -226,6 +226,13 @@ through `RequestSignature.status`. `docs/request-signing.md` is the host's
 guide. `bin/e2e-request-signing` checks signing against Mollie's real API and
 is never part of `bin/rails test`.
 
+**Next-gen events:** `ProcessWebhookEventJob` syncs only `sales-invoice.*`
+events: it finds the local `SalesInvoice` by `entityId`, fetches the invoice
+from Mollie and calls `SalesInvoice.record_from_mollie` with that invoice's
+customer (the event carries none). An invoice with no local record is logged
+and discarded. Every other type, `payment.*` and `refund.*` included, is logged
+and ignored, because classic webhooks already sync those.
+
 **Note:** `ProcessWebhookEventJob` receives event data with **camelCase**
 string keys (e.g., `event["entityId"]`, not `event["entity_id"]`), unlike
 classic webhooks where the Mollie SDK converts to snake_case.

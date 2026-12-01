@@ -214,10 +214,10 @@ Create, retrieve, and manage sales invoices through Mollie's Sales Invoices API.
 `MolliePay::SalesInvoice` with its status, amount, currency, invoice number,
 recipient identifier, memo, and issued, paid and due dates.
 `mollie_mark_invoice_paid` marks an issued invoice paid at Mollie and on the
-local record. The local record does not yet follow a status change made at
-Mollie, such as the customer paying the invoice, because next-gen webhook
-events are only logged so far. `invoice.mollie_record` fetches the full,
-current invoice from Mollie.
+local record. To have the local record follow a status change made at Mollie,
+such as the customer paying the invoice, subscribe a next-gen webhook to the
+`sales-invoice.*` events (see [docs/webhooks.md](docs/webhooks.md)).
+`invoice.mollie_record` fetches the full, current invoice from Mollie.
 
 ```ruby
 # Create a draft invoice (returns a MolliePay::SalesInvoice)
