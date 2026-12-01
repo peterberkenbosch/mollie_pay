@@ -124,17 +124,13 @@ Example release body:
   `name` column and partial unique index on subscriptions
 ```
 
-### 7. Publish Gem (Optional)
+### 7. Publish to RubyGems.org
 
-If publishing to RubyGems.org:
+The gem is published to RubyGems.org. Build it from the tagged commit and push it:
 
-1. Update `mollie_pay.gemspec` to remove or update the `allowed_push_host` restriction
-2. Build the gem: `gem build mollie_pay.gemspec`
-3. Push to RubyGems: `gem push mollie_pay-X.Y.Z.gem`
-
-Currently, the gemspec has `allowed_push_host` set to prevent accidental pushes:
-```ruby
-spec.metadata["allowed_push_host"] = "TODO: Set to 'http://mygemserver.com'"
+```bash
+gem build mollie_pay.gemspec
+gem push mollie_pay-X.Y.Z.gem
 ```
 
 ## Post-Release
