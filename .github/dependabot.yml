@@ -5,6 +5,10 @@ updates:
   schedule:
     interval: weekly
   open-pull-requests-limit: 10
+  ignore:
+  # Minitest 6 drops minitest/mock, which Rails 8.1 needs. See the Gemfile.
+  - dependency-name: minitest
+    update-types: ["version-update:semver-major"]
 - package-ecosystem: github-actions
   directory: "/"
   schedule:
