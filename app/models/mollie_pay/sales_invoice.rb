@@ -39,8 +39,8 @@ module MolliePay
         currency:             currency,
         recipient_identifier: mollie_si.recipient_identifier,
         memo:                 mollie_si.memo,
-        issued_at:            mollie_si.issued_at,
-        paid_at:              mollie_si.paid_at,
+        issued_at:            invoice.issued_at || mollie_si.issued_at,
+        paid_at:              invoice.paid_at || mollie_si.paid_at,
         due_at:               mollie_si.due_at
       )
 

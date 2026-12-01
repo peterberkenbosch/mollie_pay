@@ -25,6 +25,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- `SalesInvoice.record_from_mollie` keeps `issued_at` and `paid_at` once set,
+  as `Payment` does. A response fetched before the invoice was paid but saved
+  after it no longer clears `paid_at`.
 - The next-gen webhook endpoint answers `422` to an event without `resource`
   `"event"` or without a string `entityId`, as well as without `id` or `type`,
   and enqueues nothing. A signed JSON body that is not an object also gets

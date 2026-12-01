@@ -124,6 +124,21 @@ module MolliePay
       assert_no_enqueued_jobs only: NotifyBillableJob
     end
 
+    test "record_from_mollie keeps issued_at and paid_at once set" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_sales_invoices(:acme_issued)
+      paid_at = 1.hour.ago.change(usec: 0)
+      existing.update!(status: "paid", paid_at: paid_at)
+
+      # A response fetched before the invoice was paid, saved after.
+      stale = fake_mollie_si(id: existing.mollie_id, status: "issued", issued_at: nil, paid_at: nil)
+      SalesInvoice.record_from_mollie(stale, customer)
+
+      existing.reload
+      assert_equal Time.zone.parse("2026-03-01 12:00:00"), existing.issued_at
+      assert_equal paid_at, existing.paid_at
+    end
+
     test "record_from_mollie handles RecordNotUnique" do
       customer = mollie_pay_customers(:acme)
       existing = mollie_pay_sales_invoices(:acme_issued)
