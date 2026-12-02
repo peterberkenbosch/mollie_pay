@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+- `MolliePay::Payment` and `mollie_pay_first` now accept a zero amount
+  (`BigDecimal("0")`) for `"first"` payments so hosts can establish credit card
+  and PayPal mandates without charging a fee. One-off and recurring payments
+  still require an amount greater than zero.
+
 ### Added
 - Next-gen `sales-invoice.*` webhook events update the local
   `MolliePay::SalesInvoice`: `ProcessWebhookEventJob` fetches the invoice from
