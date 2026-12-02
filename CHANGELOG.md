@@ -12,6 +12,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   still require an amount greater than zero.
 
 ### Added
+- `MolliePay::Payment#created_at_mollie` stores Mollie's `createdAt` timestamp
+  (populated once from `mp.created_at` in `Payment.record_from_mollie` and
+  when creating checkout payments), so hosts can read when Mollie created a
+  recurring payment even when its webhook arrives late. Upgrading requires
+  installing and running the new migration:
+  `bin/rails mollie_pay:install:migrations db:migrate`.
 - Next-gen `sales-invoice.*` webhook events update the local
   `MolliePay::SalesInvoice`: `ProcessWebhookEventJob` fetches the invoice from
   Mollie and records it, so `on_mollie_sales_invoice_issued` and
