@@ -84,10 +84,11 @@ module MolliePay
       assign_attributes(amount: amount, interval: interval)
       validate!
 
-      conditional_sync_update!(
+      updated = conditional_sync_update!(
         from_status: ACTIVE_STATUSES,
         attributes:  { amount: amount, interval: interval }
       )
+      yield if updated && block_given?
       self
     end
 

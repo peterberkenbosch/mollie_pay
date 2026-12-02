@@ -160,13 +160,13 @@ module MolliePay
       subscription.record_swap!(
         amount:   amount || subscription.amount,
         interval: interval || subscription.interval
-      )
-
-      on_mollie_subscription_swapped(
-        subscription,
-        previous_amount: previous_amount,
-        previous_interval: previous_interval
-      )
+      ) do
+        on_mollie_subscription_swapped(
+          subscription,
+          previous_amount: previous_amount,
+          previous_interval: previous_interval
+        )
+      end
 
       subscription
     end

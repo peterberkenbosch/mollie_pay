@@ -1435,6 +1435,33 @@ module MolliePay
 
       assert_equal "canceled", payment.reload.status
       assert_equal 1, payment.sync_version
+
+      racing_payment = Payment.create!(
+        customer:      mollie_pay_customers(:acme),
+        mollie_id:     "tr_cancel_race_paid",
+        status:        "open",
+        amount:        BigDecimal("15.00"),
+        currency:      "EUR",
+        sequence_type: "oneoff"
+      )
+      paid_version = nil
+
+      Mollie::Payment.stub(:get, mollie_payment) do
+        Mollie::Payment.stub(:delete, ->(_id) {
+          racing_payment.update_columns(status: "paid", paid_at: Time.current, sync_version: 2)
+          paid_version = 2
+          nil
+        }) do
+          result = @org.mollie_cancel_payment(racing_payment)
+          assert_equal "paid", result.status
+          assert_nil result.canceled_at
+          assert_equal paid_version, result.sync_version
+        end
+      end
+
+      assert_equal "paid", racing_payment.reload.status
+      assert_nil racing_payment.canceled_at
+      assert_equal paid_version, racing_payment.sync_version
     end
 
     test "mollie_cancel_subscription and mollie_swap_subscription bump sync_version" do
@@ -1450,6 +1477,30 @@ module MolliePay
       end
       assert_equal 2, subscription.reload.sync_version
       assert_equal "canceled", subscription.status
+    end
+
+    test "mollie_swap_subscription skips swap hook when subscription is canceled concurrently" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      original_amount = subscription.amount
+      original_interval = subscription.interval
+      hook_calls = 0
+
+      @org.define_singleton_method(:on_mollie_subscription_swapped) { |*_args, **_kwargs| hook_calls += 1 }
+
+      Mollie::Customer::Subscription.stub(:update, ->(*_args, **_kwargs) {
+        subscription.mark_canceled!
+        OpenStruct.new
+      }) do
+        result = @org.mollie_swap_subscription(amount: BigDecimal("49.99"), interval: "1 year")
+        assert_equal "canceled", result.status
+        assert_equal original_amount, result.amount
+        assert_equal original_interval, result.interval
+      end
+
+      assert_equal 0, hook_calls
+      assert_equal "canceled", subscription.reload.status
+      assert_equal original_amount, subscription.amount
+      assert_equal original_interval, subscription.interval
     end
 
     test "mollie_mark_invoice_paid sends correct params to Mollie" do

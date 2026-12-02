@@ -257,6 +257,27 @@ module MolliePay
       assert_equal original_mandated_at, valid_mandate.mandated_at
     end
 
+    test "record_status returns true only when transitioning to valid and validates status" do
+      customer = mollie_pay_customers(:acme)
+      mandate = Mandate.create!(customer: customer, mollie_id: "mdt_record_status_valid", status: "pending", method: "directdebit")
+
+      assert mandate.record_status("valid")
+      assert_equal "valid", mandate.reload.status
+      assert_not_nil mandate.mandated_at
+
+      original_mandated_at = mandate.mandated_at
+      assert_not mandate.record_status("valid")
+      assert_equal original_mandated_at, mandate.reload.mandated_at
+
+      other_pending = Mandate.create!(customer: customer, mollie_id: "mdt_record_status_invalid", status: "pending", method: "directdebit")
+      assert_not other_pending.record_status("invalid")
+      assert_equal "invalid", other_pending.reload.status
+      assert_nil other_pending.mandated_at
+
+      assert_raises(ActiveRecord::RecordInvalid) { mandate.record_status("nonsense") }
+      assert_equal "valid", mandate.reload.status
+    end
+
     test "record_from_mollie_mandate raises RecordInvalid for invalid status or blank method on existing mandate" do
       existing = mollie_pay_mandates(:acme_mandate)
 

@@ -620,8 +620,10 @@ module MolliePay
 
     test "record_swap! updates active or pending subscription, bumps sync_version, validates inputs, and preserves terminal states" do
       active = mollie_pay_subscriptions(:acme_monthly)
-      returned = active.record_swap!(amount: BigDecimal("49.00"), interval: "1 year")
+      yielded = 0
+      returned = active.record_swap!(amount: BigDecimal("49.00"), interval: "1 year") { yielded += 1 }
       assert_same active, returned
+      assert_equal 1, yielded
       assert_equal BigDecimal("49.00"), active.amount
       assert_equal "1 year", active.interval
       assert_equal 1, active.sync_version
@@ -633,7 +635,8 @@ module MolliePay
 
       active.mark_canceled!
       version_after_cancel = active.sync_version
-      active.record_swap!(amount: BigDecimal("99.00"), interval: "2 years")
+      active.record_swap!(amount: BigDecimal("99.00"), interval: "2 years") { yielded += 1 }
+      assert_equal 1, yielded
       assert_equal BigDecimal("49.00"), active.amount
       assert_equal "1 year", active.interval
       assert_equal version_after_cancel, active.sync_version
