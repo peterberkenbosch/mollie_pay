@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_02_000001) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_02_000002) do
   create_table "mollie_pay_chargebacks", id: :string, force: :cascade do |t|
     t.decimal "amount", precision: 15, scale: 4, default: "0.0", null: false
     t.datetime "created_at", null: false
@@ -69,6 +69,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_02_000001) do
     t.string "subscription_id"
     t.datetime "updated_at", null: false
     t.integer "sync_version", default: 0, null: false
+    t.datetime "created_at_mollie"
     t.index ["customer_id", "status"], name: "index_mollie_pay_payments_on_customer_id_and_status"
     t.index ["customer_id"], name: "index_mollie_pay_payments_on_customer_id"
     t.index ["mollie_id"], name: "index_mollie_pay_payments_on_mollie_id", unique: true

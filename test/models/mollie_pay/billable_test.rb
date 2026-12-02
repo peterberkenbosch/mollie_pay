@@ -356,6 +356,24 @@ module MolliePay
       assert_equal "first", payment.sequence_type
     end
 
+    test "mollie_pay_once and mollie_pay_first store created_at_mollie when Mollie returns createdAt" do
+      webmock_payment = webmock_mollie_payment_create(id: "tr_webmock_created_at") do
+        @org.mollie_pay_once(amount: BigDecimal("10.00"), description: "WebMock", redirect_url: "https://example.com/return")
+      end
+      assert_equal Time.utc(2026, 3, 15, 12, 0, 0), webmock_payment.reload.created_at_mollie
+
+      first_time = Time.utc(2026, 5, 10, 14, 20, 0)
+      first_payment = stub_mollie_payment_create(id: "tr_first_created_at", created_at: first_time) do
+        @org.mollie_pay_first(amount: BigDecimal("0"), description: "Setup", redirect_url: "https://example.com/return")
+      end
+      assert_equal first_time, first_payment.reload.created_at_mollie
+
+      without_timestamp = stub_mollie_payment_create(id: "tr_no_created_at") do
+        @org.mollie_pay_once(amount: BigDecimal("10.00"), description: "No timestamp", redirect_url: "https://example.com/return")
+      end
+      assert_nil without_timestamp.reload.created_at_mollie
+    end
+
     test "mollie_pay_first rejects negative and nil amounts before calling Mollie" do
       never_called = ->(**) { flunk "Mollie::Payment.create should not be called" }
 

@@ -938,11 +938,177 @@ module MolliePay
       assert_raises(ActiveRecord::RecordInvalid) { Payment.record_from_mollie(zero_recurring) }
     end
 
+    test "record_from_mollie stores created_at_mollie from Time and ISO-8601 string on insert" do
+      customer = mollie_pay_customers(:acme)
+      mollie_time = Time.utc(2026, 2, 10, 8, 30, 0)
+
+      mp_with_time = stub_mollie_payment(
+        id: "tr_created_at_time",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: mollie_time
+      )
+      payment_from_time = Payment.record_from_mollie(mp_with_time)
+      assert_equal mollie_time, payment_from_time.reload.created_at_mollie
+      assert_operator payment_from_time.created_at_mollie, :<, payment_from_time.created_at
+
+      mp_with_string = stub_mollie_payment(
+        id: "tr_created_at_string",
+        status: "open",
+        customer_id: customer.mollie_id,
+        sequence_type: "oneoff",
+        amount_value: "15.00",
+        amount_currency: "EUR",
+        created_at: "2026-03-15T12:00:00+00:00"
+      )
+      payment_from_string = Payment.record_from_mollie(mp_with_string)
+      assert_equal Time.utc(2026, 3, 15, 12, 0, 0), payment_from_string.reload.created_at_mollie
+    end
+
+    test "record_from_mollie backfills nil created_at_mollie once and preserves it across later syncs" do
+      customer = mollie_pay_customers(:acme)
+      payment = Payment.create!(
+        customer: customer,
+        mollie_id: "tr_created_at_backfill",
+        status: "open",
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring"
+      )
+      assert_nil payment.created_at_mollie
+
+      original_mollie_time = Time.utc(2026, 4, 1, 9, 15, 0)
+      paid_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: original_mollie_time
+      )
+      Payment.record_from_mollie(paid_mp)
+      assert_equal original_mollie_time, payment.reload.created_at_mollie
+
+      different_time_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: Time.utc(2026, 5, 1, 10, 0, 0)
+      )
+      Payment.record_from_mollie(different_time_mp)
+      assert_equal original_mollie_time, payment.reload.created_at_mollie
+
+      nil_time_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: nil
+      )
+      Payment.record_from_mollie(nil_time_mp)
+      assert_equal original_mollie_time, payment.reload.created_at_mollie
+
+      minimal_mp = Object.new
+      amount = OpenStruct.new(value: "25.00", currency: "EUR")
+      {
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount: amount,
+        subscription_id: nil,
+        amount_refunded: nil,
+        amount_remaining: nil,
+        amount_captured: nil,
+        amount_charged_back: nil
+      }.each { |k, v| minimal_mp.define_singleton_method(k) { v } }
+
+      Payment.record_from_mollie(minimal_mp)
+      assert_equal original_mollie_time, payment.reload.created_at_mollie
+    end
+
+    test "record_from_mollie ignores created_at_mollie on stale status responses" do
+      customer = mollie_pay_customers(:acme)
+      payment = Payment.create!(
+        customer: customer,
+        mollie_id: "tr_created_at_stale",
+        status: "paid",
+        paid_at: Time.current,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "oneoff",
+        sync_version: 2
+      )
+
+      stale_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "open",
+        customer_id: customer.mollie_id,
+        sequence_type: "oneoff",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: Time.utc(2026, 4, 1, 9, 15, 0)
+      )
+
+      Payment.record_from_mollie(stale_mp, expected_version: 2)
+      payment.reload
+      assert_equal "paid", payment.status
+      assert_nil payment.created_at_mollie
+      assert_equal 2, payment.sync_version
+    end
+
+    test "record_from_mollie raises StaleSyncError instead of converging when a version-mismatched sync would fill created_at_mollie" do
+      customer = mollie_pay_customers(:acme)
+      payment = Payment.create!(
+        customer: customer,
+        mollie_id: "tr_created_at_version_race",
+        status: "paid",
+        paid_at: Time.current,
+        amount: BigDecimal("29.00"),
+        currency: "EUR",
+        sequence_type: "recurring"
+      )
+      Payment.where(id: payment.id).update_all("sync_version = sync_version + 1")
+
+      mollie_time = Time.utc(2026, 4, 2, 11, 0, 0)
+      mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "29.00",
+        amount_currency: "EUR",
+        created_at: mollie_time
+      )
+
+      assert_raises(MolliePay::StaleSyncError) do
+        Payment.record_from_mollie(mp, expected_version: 0)
+      end
+      assert_nil payment.reload.created_at_mollie
+
+      Payment.record_from_mollie(mp, expected_version: 1)
+      assert_equal mollie_time, payment.reload.created_at_mollie
+      assert_equal 2, payment.sync_version
+
+      # Once created_at_mollie is populated, a version-mismatched duplicate converges.
+      Payment.record_from_mollie(mp, expected_version: 1)
+      assert_equal 2, payment.reload.sync_version
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,
                             mandate_id: nil, subscription_id: nil, amount_refunded: nil, amount_remaining: nil,
-                            amount_captured: nil, amount_charged_back: nil, redirect_url: nil)
+                            amount_captured: nil, amount_charged_back: nil, redirect_url: nil, created_at: nil)
       amount = OpenStruct.new(value: amount_value, currency: amount_currency)
       OpenStruct.new(
         id:                  id,
@@ -956,7 +1122,8 @@ module MolliePay
         amount_remaining:    amount_remaining,
         amount_captured:     amount_captured,
         amount_charged_back: amount_charged_back,
-        redirect_url:        redirect_url
+        redirect_url:        redirect_url,
+        created_at:          created_at
       )
     end
   end

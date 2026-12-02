@@ -356,9 +356,10 @@ module MolliePay
 
     def persist_created_mollie_payment(payment, mp)
       payment.assign_attributes(
-        mollie_id:    mp.id,
-        status:       mp.status,
-        checkout_url: mp.checkout_url
+        mollie_id:         mp.id,
+        status:            mp.status,
+        checkout_url:      mp.checkout_url,
+        created_at_mollie: mp.try(:created_at)
       )
 
       saved_payment, result = Payment.save_new_mollie_record(payment)
