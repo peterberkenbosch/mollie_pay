@@ -144,5 +144,179 @@ module MolliePay
         assert_nil Mandate.record_from_mollie_payment(payment)
       end
     end
+
+    test "ALLOWED_FROM covers every status without self-edges or terminal egress" do
+      assert_equal Mandate::STATUSES.sort, Mandate::ALLOWED_FROM.keys.sort
+
+      Mandate::ALLOWED_FROM.each do |status, predecessors|
+        assert_not_includes predecessors, status
+        assert_empty predecessors - Mandate::STATUSES
+      end
+
+      assert_not_includes Mandate::ALLOWED_FROM.values.flatten, "invalid"
+    end
+
+    test "record_from_mollie_mandate keeps an invalid mandate invalid and preserves method when stale valid or pending lands" do
+      customer = mollie_pay_customers(:acme)
+      mandate = Mandate.create!(customer: customer, mollie_id: "mdt_revoked", status: "invalid", method: "directdebit")
+
+      %w[ valid pending ].each do |stale_status|
+        stale = OpenStruct.new(id: "mdt_revoked", status: stale_status, method: "creditcard")
+        result = Mandate.record_from_mollie_mandate(stale, customer)
+
+        assert_equal "invalid", result.status
+        assert_equal "directdebit", result.method
+        assert_not result.changed?
+        assert_equal "invalid", mandate.reload.status
+        assert_equal "directdebit", mandate.method
+        assert_no_enqueued_jobs only: NotifyBillableJob
+      end
+
+      assert_not mandate.record_status("valid")
+      assert_equal "invalid", mandate.reload.status
+      assert_not mandate.record_status("pending")
+      assert_equal "invalid", mandate.reload.status
+    end
+
+    test "record_from_mollie_mandate preserves method on valid mandate when stale pending lands" do
+      mandate = mollie_pay_mandates(:acme_mandate)
+      stale = OpenStruct.new(id: mandate.mollie_id, status: "pending", method: "creditcard")
+
+      result = Mandate.record_from_mollie_mandate(stale, mandate.customer)
+
+      assert_equal "valid", result.status
+      assert_equal "directdebit", result.method
+      assert_equal "directdebit", mandate.reload.method
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie_mandate updates method on same-status valid response without re-firing created hook" do
+      mandate = mollie_pay_mandates(:acme_mandate)
+      original_mandated_at = mandate.mandated_at
+      updated = OpenStruct.new(id: mandate.mollie_id, status: "valid", method: "creditcard")
+
+      result = Mandate.record_from_mollie_mandate(updated, mandate.customer)
+
+      assert_equal "valid", result.status
+      assert_equal "creditcard", result.method
+      assert_equal "creditcard", mandate.reload.method
+      assert_equal original_mandated_at, mandate.mandated_at
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie_mandate recovers from mollie_id uniqueness RecordInvalid on concurrent insert" do
+      customer = mollie_pay_customers(:acme)
+      winner = Mandate.create!(customer: customer, mollie_id: "mdt_insert_invalid", status: "pending", method: "directdebit")
+      valid = OpenStruct.new(id: "mdt_insert_invalid", status: "valid", method: "directdebit")
+
+      result = Mandate.stub(:find_or_initialize_by, Mandate.new(mollie_id: "mdt_insert_invalid")) do
+        Mandate.record_from_mollie_mandate(valid, customer)
+      end
+
+      assert_equal winner.id, result.id
+      assert_equal "valid", winner.reload.status
+      assert_not_nil winner.mandated_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_mandate_created, winner ]
+    end
+
+    test "record_from_mollie_mandate recovers from database RecordNotUnique on concurrent insert" do
+      customer = mollie_pay_customers(:acme)
+      winner = Mandate.create!(customer: customer, mollie_id: "mdt_insert_unique", status: "pending", method: "directdebit")
+      new_mandate = Mandate.new(mollie_id: "mdt_insert_unique")
+      new_mandate.define_singleton_method(:valid?) { |*| true }
+      valid = OpenStruct.new(id: "mdt_insert_unique", status: "valid", method: "directdebit")
+
+      result = Mandate.stub(:find_or_initialize_by, new_mandate) do
+        Mandate.record_from_mollie_mandate(valid, customer)
+      end
+
+      assert_equal winner.id, result.id
+      assert_equal "valid", winner.reload.status
+      assert_not_nil winner.mandated_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_mandate_created, winner ]
+    end
+
+    test "mark_invalid! transitions pending or valid mandates to invalid and keeps invalid intact" do
+      customer = mollie_pay_customers(:acme)
+      pending_mandate = Mandate.create!(customer: customer, mollie_id: "mdt_pending_revoke", status: "pending", method: "directdebit")
+      returned = pending_mandate.mark_invalid!
+      assert_same pending_mandate, returned
+      assert_equal "invalid", pending_mandate.status
+      assert_equal "invalid", pending_mandate.reload.status
+
+      valid_mandate = mollie_pay_mandates(:acme_mandate)
+      original_mandated_at = valid_mandate.mandated_at
+      valid_mandate.mark_invalid!
+      assert_equal "invalid", valid_mandate.reload.status
+      assert_equal original_mandated_at, valid_mandate.mandated_at
+
+      valid_mandate.mark_invalid!
+      assert_equal "invalid", valid_mandate.reload.status
+      assert_equal original_mandated_at, valid_mandate.mandated_at
+    end
+
+    test "record_status returns true only when transitioning to valid and validates status" do
+      customer = mollie_pay_customers(:acme)
+      mandate = Mandate.create!(customer: customer, mollie_id: "mdt_record_status_valid", status: "pending", method: "directdebit")
+
+      assert mandate.record_status("valid")
+      assert_equal "valid", mandate.reload.status
+      assert_not_nil mandate.mandated_at
+
+      original_mandated_at = mandate.mandated_at
+      assert_not mandate.record_status("valid")
+      assert_equal original_mandated_at, mandate.reload.mandated_at
+
+      other_pending = Mandate.create!(customer: customer, mollie_id: "mdt_record_status_invalid", status: "pending", method: "directdebit")
+      assert_not other_pending.record_status("invalid")
+      assert_equal "invalid", other_pending.reload.status
+      assert_nil other_pending.mandated_at
+
+      assert_raises(ActiveRecord::RecordInvalid) { mandate.record_status("nonsense") }
+      assert_equal "valid", mandate.reload.status
+    end
+
+    test "record_from_mollie_mandate raises RecordInvalid for invalid status or blank method on existing mandate" do
+      existing = mollie_pay_mandates(:acme_mandate)
+
+      invalid_status = OpenStruct.new(id: existing.mollie_id, status: "nonsense", method: "directdebit")
+      assert_raises(ActiveRecord::RecordInvalid) { Mandate.record_from_mollie_mandate(invalid_status, existing.customer) }
+
+      blank_method = OpenStruct.new(id: existing.mollie_id, status: "valid", method: nil)
+      assert_raises(ActiveRecord::RecordInvalid) { Mandate.record_from_mollie_mandate(blank_method, existing.customer) }
+
+      assert_equal "valid", existing.reload.status
+      assert_equal "directdebit", existing.method
+    end
+
+    test "record_from_mollie_mandate and record_status honor won valid transition when concurrent revoke commits before reload" do
+      customer = mollie_pay_customers(:acme)
+
+      pending_for_sync = Mandate.create!(customer: customer, mollie_id: "mdt_race_sync", status: "pending", method: "directdebit")
+      pending_for_sync.define_singleton_method(:reload) do |*args|
+        Mandate.where(id: id).update_all(status: "invalid")
+        super(*args)
+      end
+
+      valid_mm = OpenStruct.new(id: "mdt_race_sync", status: "valid", method: "directdebit")
+      Mandate.stub(:find_or_initialize_by, pending_for_sync) do
+        Mandate.record_from_mollie_mandate(valid_mm, customer)
+      end
+
+      assert_equal "invalid", pending_for_sync.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_mandate_created, pending_for_sync ]
+
+      pending_for_status = Mandate.create!(customer: customer, mollie_id: "mdt_race_status", status: "pending", method: "directdebit")
+      pending_for_status.define_singleton_method(:reload) do |*args|
+        Mandate.where(id: id).update_all(status: "invalid")
+        super(*args)
+      end
+
+      assert pending_for_status.record_status("valid")
+      assert_equal "invalid", pending_for_status.status
+    end
   end
 end

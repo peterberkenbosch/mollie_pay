@@ -322,7 +322,262 @@ module MolliePay
       assert_enqueued_jobs 1, only: RefreshPendingMandateJob
     end
 
+    # === Out-of-order and concurrent webhook interleavings ===
+
+    test "stale open payment response saved after paid makes no re-fetch and keeps paid outside a transaction" do
+      payment = mollie_pay_payments(:acme_oneoff)
+      outer_transactions = Payment.connection.open_transactions
+      transactions_during_get = nil
+      get_calls = 0
+
+      # Simulate Job A fetching "open" while Job B saves "paid" before Job A finishes.
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{payment.mollie_id}").to_return do
+        get_calls += 1
+        transactions_during_get = Payment.connection.open_transactions
+        paid_response = parse_mollie_object(Mollie::Payment, mollie_fixture("payment", id: payment.mollie_id, status: "paid", customer_id: payment.customer.mollie_id))
+        Payment.record_from_mollie(paid_response, expected_version: 0)
+        { status: 200, body: mollie_fixture("payment", id: payment.mollie_id, status: "open", customer_id: payment.customer.mollie_id),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      with_organization_hook(:on_mollie_payment_paid) do |calls|
+        perform_enqueued_jobs(only: NotifyBillableJob) { ProcessWebhookJob.perform_now(payment.mollie_id) }
+
+        assert_equal 1, calls.size
+      end
+
+      assert_equal 1, get_calls
+      assert_equal outer_transactions, transactions_during_get
+      assert_equal "paid", payment.reload.status
+      assert_not_nil payment.paid_at
+    end
+
+    test "concurrent payment amount_refunded updates re-fetch and converge without regressing" do
+      payment = mollie_pay_payments(:acme_first)
+      get_calls = 0
+
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{payment.mollie_id}").to_return do
+        get_calls += 1
+        if get_calls == 1
+          newer_json = JSON.parse(mollie_fixture("payment", id: payment.mollie_id, status: "paid", customer_id: payment.customer.mollie_id))
+            .merge("amountRefunded" => { "currency" => "EUR", "value" => "5.00" }).to_json
+          Payment.record_from_mollie(parse_mollie_object(Mollie::Payment, newer_json), expected_version: payment.sync_version)
+          stale_json = JSON.parse(mollie_fixture("payment", id: payment.mollie_id, status: "paid", customer_id: payment.customer.mollie_id))
+            .merge("amountRefunded" => { "currency" => "EUR", "value" => "0.00" }).to_json
+          { status: 200, body: stale_json, headers: { "Content-Type" => "application/hal+json" } }
+        else
+          fresh_json = JSON.parse(mollie_fixture("payment", id: payment.mollie_id, status: "paid", customer_id: payment.customer.mollie_id))
+            .merge("amountRefunded" => { "currency" => "EUR", "value" => "5.00" }).to_json
+          { status: 200, body: fresh_json, headers: { "Content-Type" => "application/hal+json" } }
+        end
+      end
+
+      ProcessWebhookJob.perform_now(payment.mollie_id)
+
+      assert_equal 2, get_calls
+      assert_equal BigDecimal("5.00"), payment.reload.amount_refunded
+    end
+
+    test "new payment webhook racing with concurrent insert re-fetches cleanly even under QueryCache" do
+      customer = mollie_pay_customers(:acme)
+      mollie_id = "tr_nil_race_cached"
+      get_calls = 0
+
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{mollie_id}").to_return do
+        get_calls += 1
+        if get_calls == 1
+          Payment.create!(
+            customer: customer, mollie_id: mollie_id, status: "open",
+            amount: BigDecimal("10.00"), currency: "EUR", sequence_type: "oneoff"
+          )
+        end
+        { status: 200, body: mollie_fixture("payment", id: mollie_id, status: "paid", customer_id: customer.mollie_id),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      ActiveRecord::Base.cache do
+        ProcessWebhookJob.perform_now(mollie_id)
+      end
+
+      payment = Payment.find_by!(mollie_id: mollie_id)
+      assert_equal 2, get_calls
+      assert_equal "paid", payment.status
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, payment ]
+    end
+
+    test "identical concurrent paid webhooks short-circuit without re-fetching" do
+      payment = mollie_pay_payments(:acme_first)
+      get_calls = 0
+
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{payment.mollie_id}").to_return do
+        get_calls += 1
+        # Another worker completes an identical paid sync while our GET is in flight.
+        Payment.where(id: payment.id).update_all("sync_version = sync_version + 1")
+        { status: 200, body: mollie_fixture("payment", id: payment.mollie_id, status: "paid", customer_id: payment.customer.mollie_id, sequence_type: "first"),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      ProcessWebhookJob.perform_now(payment.mollie_id)
+
+      assert_equal 1, get_calls
+      assert_equal "paid", payment.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "stale active subscription response after suspension re-fetches via customer endpoint and stays suspended" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer_id = subscription.customer.mollie_id
+      url = "#{MOLLIE_API_BASE}/customers/#{customer_id}/subscriptions/#{subscription.mollie_id}"
+      call_count = 0
+
+      stub_request(:get, url).to_return do
+        call_count += 1
+        if call_count == 1
+          # Concurrent worker suspends the subscription while our GET is in flight.
+          suspended_ms = parse_mollie_object(
+            Mollie::Customer::Subscription,
+            mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "suspended")
+          )
+          Subscription.record_from_mollie(suspended_ms, expected_version: subscription.sync_version)
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "active"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        else
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "suspended"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        end
+      end
+
+      ProcessWebhookJob.perform_now(subscription.mollie_id)
+
+      assert_equal 2, call_count
+      assert_equal "suspended", subscription.reload.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+    end
+
+    test "subscription webhook overlapping with mollie_swap_subscription re-fetches swapped amount" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      subscription.update!(status: "pending")
+      customer_id = subscription.customer.mollie_id
+      url = "#{MOLLIE_API_BASE}/customers/#{customer_id}/subscriptions/#{subscription.mollie_id}"
+      call_count = 0
+
+      stub_request(:get, url).to_return do
+        call_count += 1
+        if call_count == 1
+          subscription.record_swap!(amount: BigDecimal("49.99"), interval: "1 year")
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "active", amount_value: "25.00", interval: "1 month"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        else
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "active", amount_value: "49.99", interval: "1 year"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        end
+      end
+
+      ProcessWebhookJob.perform_now(subscription.mollie_id)
+
+      assert_equal 2, call_count
+      subscription.reload
+      assert_equal "active", subscription.status
+      assert_equal BigDecimal("49.99"), subscription.amount
+      assert_equal "1 year", subscription.interval
+    end
+
+    test "subscription ABA active-suspended-active closes the no-op hole via version bump" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer_id = subscription.customer.mollie_id
+      url = "#{MOLLIE_API_BASE}/customers/#{customer_id}/subscriptions/#{subscription.mollie_id}"
+      call_count = 0
+
+      stub_request(:get, url).to_return do
+        call_count += 1
+        if call_count == 1
+          # Job B observes restored active state and bumps sync_version before Job A saves stale suspended.
+          active_ms = parse_mollie_object(
+            Mollie::Customer::Subscription,
+            mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "active")
+          )
+          Subscription.record_from_mollie(active_ms, expected_version: subscription.sync_version)
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "suspended"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        else
+          { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "active"),
+            headers: { "Content-Type" => "application/hal+json" } }
+        end
+      end
+
+      ProcessWebhookJob.perform_now(subscription.mollie_id)
+
+      assert_equal 2, call_count
+      assert_equal "active", subscription.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "three consecutive StaleSyncErrors re-enqueue ProcessWebhookJob and cap at 2 job attempts" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer_id = subscription.customer.mollie_id
+      url = "#{MOLLIE_API_BASE}/customers/#{customer_id}/subscriptions/#{subscription.mollie_id}"
+      call_count = 0
+
+      stub_request(:get, url).to_return do
+        call_count += 1
+        Subscription.where(id: subscription.id).update_all("sync_version = sync_version + 1")
+        { status: 200, body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer_id, status: "suspended"),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      perform_enqueued_jobs(only: ProcessWebhookJob) do
+        assert_raises(MolliePay::StaleSyncError) do
+          ProcessWebhookJob.perform_later(subscription.mollie_id)
+        end
+      end
+
+      assert_equal 6, call_count
+      assert_equal "active", subscription.reload.status
+    end
+
+    test "mid-flight deletion of payment during HTTP GET discards without resurrecting" do
+      payment = mollie_pay_payments(:acme_oneoff)
+      mollie_id = payment.mollie_id
+      customer_mollie_id = payment.customer.mollie_id
+      get_calls = 0
+
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{mollie_id}").to_return do
+        get_calls += 1
+        payment.destroy!
+        { status: 200, body: mollie_fixture("payment", id: mollie_id, status: "paid", customer_id: customer_mollie_id),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      assert_nothing_raised { ProcessWebhookJob.perform_now(mollie_id) }
+
+      assert_equal 1, get_calls
+      assert_not Payment.exists?(mollie_id: mollie_id)
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "mid-flight deletion of subscription during HTTP GET discards without resurrecting" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      mollie_id = subscription.mollie_id
+      customer_id = subscription.customer.mollie_id
+      url = "#{MOLLIE_API_BASE}/customers/#{customer_id}/subscriptions/#{mollie_id}"
+
+      stub_request(:get, url).to_return do
+        subscription.destroy!
+        { status: 200, body: mollie_fixture("subscription", id: mollie_id, customer_id: customer_id, status: "canceled"),
+          headers: { "Content-Type" => "application/hal+json" } }
+      end
+
+      assert_nothing_raised { ProcessWebhookJob.perform_now(mollie_id) }
+
+      assert_not Subscription.exists?(mollie_id: mollie_id)
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
     private
+
+      def parse_mollie_object(klass, json)
+        klass.new(Mollie::Util.nested_underscore_keys(JSON.parse(json)))
+      end
 
       def stub_mollie_refund_get(refund, status:)
         payment_id = refund.payment.mollie_id

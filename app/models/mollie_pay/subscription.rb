@@ -1,11 +1,19 @@
 module MolliePay
   class Subscription < ApplicationRecord
+    include MolliePay::Syncable
+
     STATUSES        = %w[ pending active suspended canceled completed ].freeze
     ACTIVE_STATUSES = %w[ pending active ].freeze
+    ALLOWED_FROM    = {
+      "pending"   => [].freeze,
+      "active"    => %w[ pending suspended ].freeze,
+      "suspended" => %w[ pending active ].freeze,
+      "canceled"  => %w[ pending active suspended ].freeze,
+      "completed" => %w[ pending active suspended ].freeze
+    }.freeze
 
     belongs_to :customer
     has_many   :payments, dependent: :nullify
-
 
     validates :mollie_id, presence: true, uniqueness: true
     validates :status,    inclusion: { in: STATUSES }
@@ -22,33 +30,33 @@ module MolliePay
     scope :completed,  -> { where(status: "completed") }
     scope :named,      ->(name) { where(name: name) }
 
-    def self.record_from_mollie(ms)
+    def self.record_from_mollie(ms, expected_version: UNTRACKED)
       customer = Customer.includes(:owner).find_by!(mollie_id: ms.customer_id)
       subscription = find_or_initialize_by(mollie_id: ms.id)
-      previous_status = subscription.status
 
-      attrs = {
-        customer:    customer,
-        status:      ms.status,
-        amount:      mollie_value_to_decimal(ms.amount),
-        currency:    ms.amount.currency,
-        interval:    ms.interval,
-        canceled_at: ms.status == "canceled" && !subscription.canceled_at ? Time.current : subscription.canceled_at
-      }
+      subscription, outcome = sync_from_mollie(
+        subscription,
+        target_status:          ms.status,
+        attributes:             {
+          customer_id: customer.id,
+          amount:      mollie_value_to_decimal(ms.amount),
+          currency:    ms.amount.currency,
+          interval:    ms.interval
+        },
+        coalesce_attributes:    ms.status == "canceled" ? { canceled_at: Time.current } : {},
+        insert_attributes:      { name: ms.metadata&.dig("mollie_pay_name") || "default" },
+        association_attributes: { customer: customer },
+        expected_version:       expected_version
+      )
 
-      # Only set name on new records (never overwrite existing name from webhooks)
-      if subscription.new_record?
-        attrs[:name] = ms.metadata&.dig("mollie_pay_name") || "default"
+      if (outcome == :inserted && ms.status != "pending") || outcome == :transitioned
+        subscription.notify_billable(status: ms.status)
       end
 
-      subscription.update!(**attrs)
-      subscription.notify_billable if subscription.status != previous_status
       subscription
-    rescue ActiveRecord::RecordNotUnique
-      find_by!(mollie_id: ms.id)
     end
 
-    def notify_billable
+    def notify_billable(status: self.status)
       billable = customer.owner
 
       hook = case status
@@ -58,6 +66,27 @@ module MolliePay
       end
 
       NotifyBillableJob.perform_later(billable, hook, self) if hook
+    end
+
+    def mark_canceled!
+      conditional_sync_update!(
+        from_status:         ALLOWED_FROM.fetch("canceled"),
+        attributes:          { status: "canceled" },
+        coalesce_attributes: { canceled_at: Time.current }
+      )
+      self
+    end
+
+    def record_swap!(amount:, interval:)
+      assign_attributes(amount: amount, interval: interval)
+      validate!
+
+      updated = conditional_sync_update!(
+        from_status: ACTIVE_STATUSES,
+        attributes:  { amount: amount, interval: interval }
+      )
+      yield self if updated && block_given?
+      self
     end
 
     def mollie_record

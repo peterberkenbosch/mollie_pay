@@ -1,13 +1,36 @@
 module MolliePay
   class Payment < ApplicationRecord
+    include MolliePay::Syncable
+
     STATUSES = %w[ open pending authorized paid failed canceled expired ].freeze
     SEQUENCE_TYPES = %w[ oneoff first recurring ].freeze
+    ALLOWED_FROM = {
+      "open"       => [].freeze,
+      "pending"    => %w[ open ].freeze,
+      "authorized" => %w[ open pending ].freeze,
+      "paid"       => %w[ open pending authorized ].freeze,
+      "failed"     => %w[ open pending authorized ].freeze,
+      "canceled"   => %w[ open pending authorized ].freeze,
+      "expired"    => %w[ open pending authorized ].freeze
+    }.freeze
+    TIMESTAMP_COLUMNS = {
+      "paid"       => :paid_at,
+      "authorized" => :authorized_at,
+      "failed"     => :failed_at,
+      "canceled"   => :canceled_at,
+      "expired"    => :expired_at
+    }.freeze
+    TRACKED_AMOUNT_FIELDS = %i[
+      amount_refunded
+      amount_remaining
+      amount_captured
+      amount_charged_back
+    ].freeze
 
     belongs_to :customer
     belongs_to :subscription, optional: true
     has_many   :refunds,      dependent: :destroy
     has_many   :chargebacks,  dependent: :destroy
-
 
     # amount_remaining uses nil-semantics: nil = "never fetched from Mollie",
     # 0 = "fully captured/refunded". Only populated when Mollie includes the field.
@@ -19,56 +42,46 @@ module MolliePay
     validate  :amount_within_precision
     validates :currency,      presence: true
 
-    scope :paid,      -> { where(status: "paid") }
-    scope :failed,    -> { where(status: "failed") }
-    scope :open,      -> { where(status: "open") }
-    scope :authorized, -> { where(status: "authorized") }
-    scope :recurring, -> { where(sequence_type: "recurring") }
+    scope :paid,           -> { where(status: "paid") }
+    scope :failed,         -> { where(status: "failed") }
+    scope :open,           -> { where(status: "open") }
+    scope :authorized,     -> { where(status: "authorized") }
+    scope :recurring,      -> { where(sequence_type: "recurring") }
     scope :first_payments, -> { where(sequence_type: "first") }
 
-    def self.record_from_mollie(mp)
+    def self.record_from_mollie(mp, expected_version: UNTRACKED)
       customer = Customer.includes(:owner).find_by!(mollie_id: mp.customer_id)
-
       payment = find_or_initialize_by(mollie_id: mp.id)
-      previous_status = payment.status
-      previous_amount_charged_back = payment.amount_charged_back
+      previous_amount_charged_back = nil
 
-      # Link recurring payments to their subscription
-      if mp.subscription_id.present? && payment.subscription_id.nil?
-        subscription = Subscription.find_by(mollie_id: mp.subscription_id)
-        payment.subscription = subscription if subscription
+      payment, outcome = sync_from_mollie(
+        payment,
+        target_status:          mp.status,
+        attributes:             mollie_attributes(mp, customer),
+        coalesce_attributes:    ->(record) { mollie_coalesce_attributes(mp, existing_subscription_id: record.subscription_id) },
+        insert_attributes:      -> { insert_redirect_id_attributes(mp) },
+        association_attributes: { customer: customer },
+        expected_version:       expected_version
+      ) do |existing|
+        previous_amount_charged_back = existing.amount_charged_back
       end
 
-      payment.update!(
-        customer:            customer,
-        status:              mp.status,
-        amount:              mollie_value_to_decimal(mp.amount),
-        currency:            mp.amount.currency,
-        sequence_type:       mp.sequence_type.presence || "oneoff",
-        paid_at:             mp.status == "paid" && !payment.paid_at ? Time.current : payment.paid_at,
-        authorized_at:       mp.status == "authorized" && !payment.authorized_at ? Time.current : payment.authorized_at,
-        failed_at:           mp.status == "failed" && !payment.failed_at ? Time.current : payment.failed_at,
-        canceled_at:         mp.status == "canceled" && !payment.canceled_at ? Time.current : payment.canceled_at,
-        expired_at:          mp.status == "expired" && !payment.expired_at ? Time.current : payment.expired_at,
-        amount_refunded:     mp.amount_refunded ? mollie_value_to_decimal(mp.amount_refunded) : payment.amount_refunded,
-        amount_remaining:    mp.amount_remaining ? mollie_value_to_decimal(mp.amount_remaining) : payment.amount_remaining,
-        amount_captured:     mp.amount_captured ? mollie_value_to_decimal(mp.amount_captured) : payment.amount_captured,
-        amount_charged_back: mp.amount_charged_back ? mollie_value_to_decimal(mp.amount_charged_back) : payment.amount_charged_back
-      )
-
-      if payment.status != previous_status
-        payment.notify_billable(mp)
-      elsif payment.paid? && payment.first_payment?
-        Mandate.refresh_pending_from_mollie_payment(payment, mp)
+      case outcome
+      when :inserted
+        payment.notify_billable(mp, status: mp.status) if mp.status != "open"
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != 0
+      when :transitioned
+        payment.notify_billable(mp, status: mp.status)
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+      when :updated
+        Mandate.refresh_pending_from_mollie_payment(payment, mp) if mp.status == "paid" && payment.first_payment?
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
       end
 
-      Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
       payment
-    rescue ActiveRecord::RecordNotUnique
-      find_by!(mollie_id: mp.id)
     end
 
-    def notify_billable(mollie_payment = nil)
+    def notify_billable(mollie_payment = nil, status: self.status)
       billable = customer.owner
 
       hook = case status
@@ -88,6 +101,25 @@ module MolliePay
       end
 
       NotifyBillableJob.perform_later(billable, hook, self) if hook
+    end
+
+    def mark_canceled!
+      conditional_sync_update!(
+        from_status:         ALLOWED_FROM.fetch("canceled"),
+        attributes:          { status: "canceled" },
+        coalesce_attributes: { canceled_at: Time.current }
+      )
+      self
+    end
+
+    def attach_checkout_url!(checkout_url)
+      return self if checkout_url.blank?
+
+      conditional_sync_update!(
+        scope:               self.class.where(id: id, checkout_url: nil),
+        coalesce_attributes: { checkout_url: checkout_url }
+      )
+      self
     end
 
     def mollie_record
@@ -113,6 +145,48 @@ module MolliePay
     # Mollie expects amount as { currency: "EUR", value: "10.00" }
     def mollie_amount
       MolliePay.mollie_amount(amount, currency: currency)
+    end
+
+    private_class_method def self.mollie_attributes(mp, customer)
+      attrs = {
+        customer_id:   customer.id,
+        amount:        mollie_value_to_decimal(mp.amount),
+        currency:      mp.amount.currency,
+        sequence_type: mp.sequence_type.presence || "oneoff"
+      }
+
+      TRACKED_AMOUNT_FIELDS.each do |field|
+        value = mp.public_send(field)
+        attrs[field] = mollie_value_to_decimal(value) if value
+      end
+
+      attrs
+    end
+
+    private_class_method def self.mollie_coalesce_attributes(mp, existing_subscription_id:)
+      coalesce = {}
+
+      timestamp_column = TIMESTAMP_COLUMNS[mp.status]
+      coalesce[timestamp_column] = Time.current if timestamp_column
+
+      if mp.subscription_id.present? && existing_subscription_id.nil?
+        subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
+        coalesce[:subscription_id] = subscription_id if subscription_id
+      end
+
+      coalesce
+    end
+
+    # Reuse the UUIDv7 Billable#create_mollie_payment embedded in
+    # default_redirect_path when a fast webhook inserts the payment first,
+    # so checkout returns to the persisted payment's ID.
+    private_class_method def self.insert_redirect_id_attributes(mp)
+      redirect_payment_id = MolliePay.configuration.payment_id_from_redirect_url(mp.try(:redirect_url))
+      if redirect_payment_id && !exists?(id: redirect_payment_id)
+        { id: redirect_payment_id }
+      else
+        {}
+      end
     end
   end
 end

@@ -187,6 +187,127 @@ module MolliePay
       assert_equal expected, chargeback.mollie_amount
     end
 
+    test "sync_for_payment preserves persisted reversed_at when stale response has nil reversed_at" do
+      chargeback = mollie_pay_chargebacks(:acme_chargeback)
+      payment = chargeback.payment
+      reversed_at = 2.hours.ago.change(usec: 0)
+      chargeback.update!(reversed_at: reversed_at)
+
+      stale_mc = stub_mollie_chargeback(
+        id: chargeback.mollie_id, amount_value: "5.00", amount_currency: "EUR",
+        created_at: chargeback.created_at_mollie, reversed_at: nil
+      )
+      mollie_payment_record = OpenStruct.new(chargebacks: [ stale_mc ])
+
+      payment.stub(:mollie_record, mollie_payment_record) do
+        Chargeback.sync_for_payment(payment)
+      end
+
+      assert_equal reversed_at, chargeback.reload.reversed_at
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "sync_for_payment fires on_mollie_chargeback_reversed once under concurrent duplicate reversal" do
+      chargeback = mollie_pay_chargebacks(:acme_chargeback)
+      payment = chargeback.payment
+      stale = Chargeback.find_by!(mollie_id: chargeback.mollie_id)
+      reversed_time = Time.current.change(usec: 0)
+
+      reversed_mc = stub_mollie_chargeback(
+        id: chargeback.mollie_id, amount_value: "5.00", amount_currency: "EUR",
+        created_at: chargeback.created_at_mollie, reversed_at: reversed_time
+      )
+      mollie_payment_record = OpenStruct.new(chargebacks: [ reversed_mc ])
+
+      payment.stub(:mollie_record, mollie_payment_record) do
+        Chargeback.sync_for_payment(payment)
+        Chargeback.stub(:find_or_initialize_by, stale) do
+          Chargeback.sync_for_payment(payment)
+        end
+      end
+
+      assert_equal reversed_time, chargeback.reload.reversed_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ payment.customer.owner, :on_mollie_chargeback_reversed, chargeback ]
+    end
+
+    test "sync_for_payment recovers from mollie_id uniqueness validation race and records reversal" do
+      payment = mollie_pay_payments(:acme_oneoff)
+      winner = Chargeback.create!(
+        payment: payment, mollie_id: "chb_race_taken",
+        amount: BigDecimal("10.00"), currency: "EUR"
+      )
+      reversed_time = Time.current.change(usec: 0)
+      reversed_mc = stub_mollie_chargeback(
+        id: winner.mollie_id, amount_value: "10.00", amount_currency: "EUR",
+        created_at: 1.hour.ago.change(usec: 0).iso8601,
+        reversed_at: reversed_time.iso8601
+      )
+      mollie_payment_record = OpenStruct.new(chargebacks: [ reversed_mc ])
+
+      payment.stub(:mollie_record, mollie_payment_record) do
+        Chargeback.stub(:find_or_initialize_by, ->(_) { Chargeback.new(mollie_id: winner.mollie_id) }) do
+          Chargeback.sync_for_payment(payment)
+        end
+      end
+
+      assert_equal reversed_time, winner.reload.reversed_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ payment.customer.owner, :on_mollie_chargeback_reversed, winner ]
+    end
+
+    test "sync_for_payment recovers from database RecordNotUnique insert race and records reversal" do
+      payment = mollie_pay_payments(:acme_oneoff)
+      winner = Chargeback.create!(
+        payment: payment, mollie_id: "chb_race_db_unique",
+        amount: BigDecimal("10.00"), currency: "EUR"
+      )
+      reversed_time = Time.current.change(usec: 0)
+      reversed_mc = stub_mollie_chargeback(
+        id: winner.mollie_id, amount_value: "10.00", amount_currency: "EUR",
+        created_at: 1.hour.ago.change(usec: 0).iso8601,
+        reversed_at: reversed_time.iso8601
+      )
+      mollie_payment_record = OpenStruct.new(chargebacks: [ reversed_mc ])
+
+      new_unvalidated = ->(_) do
+        record = Chargeback.new(mollie_id: winner.mollie_id)
+        record.define_singleton_method(:valid?) { |*| true }
+        record
+      end
+
+      payment.stub(:mollie_record, mollie_payment_record) do
+        Chargeback.stub(:find_or_initialize_by, new_unvalidated) do
+          Chargeback.sync_for_payment(payment)
+        end
+      end
+
+      assert_equal reversed_time, winner.reload.reversed_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ payment.customer.owner, :on_mollie_chargeback_reversed, winner ]
+    end
+
+    test "sync_for_payment validates amount on existing rows" do
+      chargeback = mollie_pay_chargebacks(:acme_chargeback)
+      payment = chargeback.payment
+      zero_mc = stub_mollie_chargeback(
+        id: chargeback.mollie_id, amount_value: "0.00", amount_currency: "EUR"
+      )
+      five_decimal_mc = stub_mollie_chargeback(
+        id: chargeback.mollie_id, amount_value: "5.12345", amount_currency: "EUR"
+      )
+
+      payment.stub(:mollie_record, OpenStruct.new(chargebacks: [ zero_mc ])) do
+        assert_raises(ActiveRecord::RecordInvalid) { Chargeback.sync_for_payment(payment) }
+      end
+
+      payment.stub(:mollie_record, OpenStruct.new(chargebacks: [ five_decimal_mc ])) do
+        assert_raises(ActiveRecord::RecordInvalid) { Chargeback.sync_for_payment(payment) }
+      end
+
+      assert_equal BigDecimal("5.00"), chargeback.reload.amount
+    end
+
     private
 
       def stub_mollie_chargeback(id:, amount_value:, amount_currency:, created_at: nil, reversed_at: nil)

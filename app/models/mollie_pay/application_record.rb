@@ -10,6 +10,27 @@ module MolliePay
       BigDecimal(mollie_amount.value)
     end
 
+    def self.save_new_mollie_record(record)
+      record.save!
+      [ record, :inserted ]
+    rescue ActiveRecord::RecordNotUnique, ActiveRecord::RecordInvalid => error
+      if error.is_a?(ActiveRecord::RecordNotUnique) || mollie_id_taken_error?(error)
+        existing = find_by(mollie_id: record.mollie_id)
+        if existing
+          [ existing, :conflict ]
+        else
+          raise
+        end
+      else
+        raise
+      end
+    end
+
+    private_class_method def self.mollie_id_taken_error?(error)
+      errors = error.record.errors
+      errors.attribute_names == [ :mollie_id ] && errors.of_kind?(:mollie_id, :taken)
+    end
+
     private
       # The column would round a fifth decimal away on write. Refuse it
       # instead, by looking at the amount as it was given.

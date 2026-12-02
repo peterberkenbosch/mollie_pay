@@ -95,8 +95,7 @@ module MolliePay
         mandate.mollie_id,
         customer_id: mollie_customer.mollie_id
       )
-      mandate.update!(status: "invalid")
-      mandate
+      mandate.mark_invalid!
     end
 
     # === Subscriptions ===
@@ -137,8 +136,7 @@ module MolliePay
       raise MolliePay::SubscriptionNotFound, "No active subscription" unless subscription
 
       cancel_subscription_on_mollie(subscription)
-      subscription.update!(status: "canceled", canceled_at: Time.current)
-      subscription
+      subscription.mark_canceled!
     end
 
     def mollie_swap_subscription(name: "default", amount: nil, interval: nil)
@@ -159,16 +157,16 @@ module MolliePay
         **params
       )
 
-      subscription.update!(
+      subscription.record_swap!(
         amount:   amount || subscription.amount,
         interval: interval || subscription.interval
-      )
-
-      on_mollie_subscription_swapped(
-        subscription,
-        previous_amount: previous_amount,
-        previous_interval: previous_interval
-      )
+      ) do
+        on_mollie_subscription_swapped(
+          subscription,
+          previous_amount: previous_amount,
+          previous_interval: previous_interval
+        )
+      end
 
       subscription
     end
@@ -193,8 +191,7 @@ module MolliePay
       raise MolliePay::PaymentNotCancelable, "Payment #{payment.mollie_id} is not cancelable" unless mollie_payment.cancelable?
 
       Mollie::Payment.delete(payment.mollie_id)
-      payment.update!(status: "canceled", canceled_at: Time.current) unless payment.canceled_at
-      payment
+      payment.mark_canceled!
     end
 
     # Capture an authorized payment (manual-capture methods such as Billink).
@@ -278,9 +275,9 @@ module MolliePay
         payment_details: { source: source }
       )
 
-      invoice.update!(status: "paid", paid_at: Time.current)
-      on_mollie_sales_invoice_paid(invoice)
-      invoice
+      invoice.mark_paid! do
+        on_mollie_sales_invoice_paid(invoice)
+      end
     end
 
     def mollie_sales_invoice(id)
@@ -354,13 +351,22 @@ module MolliePay
         idempotency_key: SecureRandom.uuid
       )
 
-      payment.update!(
+      persist_created_mollie_payment(payment, mp)
+    end
+
+    def persist_created_mollie_payment(payment, mp)
+      payment.assign_attributes(
         mollie_id:    mp.id,
         status:       mp.status,
         checkout_url: mp.checkout_url
       )
 
-      payment
+      saved_payment, result = Payment.save_new_mollie_record(payment)
+      if result == :inserted
+        saved_payment
+      else
+        saved_payment.attach_checkout_url!(mp.checkout_url)
+      end
     end
 
     # Mollie stops a subscription itself after failed payments and sends no

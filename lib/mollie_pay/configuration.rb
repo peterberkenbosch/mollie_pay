@@ -2,6 +2,8 @@ module MolliePay
   class ConfigurationError < Error; end
 
   class Configuration
+    UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".freeze
+
     attr_accessor :api_key
     attr_accessor :host
     attr_accessor :default_redirect_path
@@ -27,6 +29,20 @@ module MolliePay
 
       path = default_redirect_path.gsub(":id", payment.id.to_s)
       "#{host_without_trailing_slash}#{path}"
+    end
+
+    def payment_id_from_redirect_url(redirect_url)
+      return nil if redirect_url.blank? || default_redirect_path.blank? || host.blank?
+      return nil unless default_redirect_path.include?(":id")
+
+      prefix = Regexp.escape(host_without_trailing_slash)
+      escaped_placeholder = Regexp.escape(":id")
+      path_pattern = Regexp.escape(default_redirect_path)
+        .sub(escaped_placeholder) { "(?<id>#{UUID_PATTERN})" }
+        .gsub(escaped_placeholder) { "\\k<id>" }
+
+      match = /\A#{prefix}#{path_pattern}\z/.match(redirect_url.to_s)
+      match&.named_captures&.fetch("id")
     end
 
     # Returns nil (not configured) or a non-empty array of secrets.

@@ -1,6 +1,13 @@
 module MolliePay
   class Mandate < ApplicationRecord
-    STATUSES = %w[ pending valid invalid ].freeze
+    include MolliePay::Syncable
+
+    STATUSES     = %w[ pending valid invalid ].freeze
+    ALLOWED_FROM = {
+      "pending" => [].freeze,
+      "valid"   => %w[ pending ].freeze,
+      "invalid" => %w[ pending valid ].freeze
+    }.freeze
 
     belongs_to :customer
 
@@ -14,20 +21,21 @@ module MolliePay
     def self.record_from_mollie_mandate(mollie_mandate, customer)
       mandate = find_or_initialize_by(mollie_id: mollie_mandate.id)
 
-      if mandate.new_record?
-        mandate.update!(
-          customer:    customer,
-          status:      mollie_mandate.status,
-          method:      mollie_mandate.method,
-          mandated_at: mollie_mandate.status == "valid" ? Time.current : nil
-        )
-        became_valid = mandate.valid_status?
-      else
-        mandate.update!(customer: customer, method: mollie_mandate.method)
-        became_valid = mandate.record_status(mollie_mandate.status)
+      mandate, outcome = sync_from_mollie(
+        mandate,
+        target_status:          mollie_mandate.status,
+        attributes:             {
+          customer_id: customer.id,
+          method:      mollie_mandate.method
+        },
+        coalesce_attributes:    mollie_mandate.status == "valid" ? { mandated_at: Time.current } : {},
+        association_attributes: { customer: customer }
+      )
+
+      if %i[ inserted transitioned ].include?(outcome) && mollie_mandate.status == "valid"
+        NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
       end
 
-      NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate) if became_valid
       mandate
     end
 
@@ -59,23 +67,26 @@ module MolliePay
     # mandate to valid. The move is one conditional UPDATE, so when the refresh
     # job and a payment webhook both saw the mandate pending, only one of them
     # fires on_mollie_mandate_created. Mollie never takes a valid mandate back
-    # to pending, so a pending answer that lands after valid is stale.
+    # to pending or revives an invalid mandate, so stale answers are ignored.
     def record_status(mollie_status)
-      unsettled = self.class.where(id: id).where.not(status: "valid")
-      became_valid = false
+      assign_attributes(status: mollie_status)
+      validate!
 
-      case mollie_status
-      when "valid"
-        now = Time.current
-        became_valid = unsettled.update_all([ "status = ?, mandated_at = COALESCE(mandated_at, ?), updated_at = ?", "valid", now, now ]) == 1
-      when "pending"
-        unsettled.update_all(status: "pending", updated_at: Time.current)
-      else
-        update!(status: mollie_status)
-      end
+      coalesce_attributes = mollie_status == "valid" ? { mandated_at: Time.current } : {}
+      outcome = sync_record_update(
+        target_status:       mollie_status,
+        coalesce_attributes: coalesce_attributes
+      )
 
-      reload
-      became_valid
+      outcome == :transitioned && mollie_status == "valid"
+    end
+
+    def mark_invalid!
+      conditional_sync_update!(
+        from_status: ALLOWED_FROM.fetch("invalid"),
+        attributes:  { status: "invalid" }
+      )
+      self
     end
 
     def valid_status?

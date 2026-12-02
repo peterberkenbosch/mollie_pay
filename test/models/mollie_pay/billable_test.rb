@@ -268,6 +268,72 @@ module MolliePay
       assert_equal "tr_no_txn", Payment.find_by!(mollie_id: "tr_no_txn").mollie_id
     end
 
+    test "mollie_pay_once recovers when an ultra-fast webhook inserts the paid payment before save" do
+      customer = mollie_pay_customers(:acme)
+      response = fake_mollie_payment(id: "tr_ultrafast", status: "open", checkout_url: "https://mollie.com/checkout/fast")
+
+      fake_create = ->(**) do
+        Payment.create!(
+          customer: customer, mollie_id: "tr_ultrafast", status: "paid",
+          paid_at: Time.current, amount: BigDecimal("10.00"), currency: "EUR", sequence_type: "oneoff"
+        )
+        response
+      end
+
+      payment = Mollie::Payment.stub(:create, fake_create) do
+        @org.mollie_pay_once(amount: BigDecimal("10.00"), description: "Fast", redirect_url: "https://example.com/return")
+      end
+
+      assert_equal "tr_ultrafast", payment.mollie_id
+      assert_equal "paid", payment.status
+      assert_equal "https://mollie.com/checkout/fast", payment.checkout_url
+      assert_equal 1, payment.sync_version
+    end
+
+    test "mollie_pay_once keeps default_redirect_path id when an ultra-fast webhook inserts the payment first" do
+      customer = mollie_pay_customers(:acme)
+      previous_redirect_path = MolliePay.configuration.default_redirect_path
+      MolliePay.configuration.default_redirect_path = "/payments/:id"
+
+      received_redirect_url = nil
+      response = fake_mollie_payment(id: "tr_ultrafast_redirect", status: "open", checkout_url: "https://mollie.com/checkout/fast-redirect")
+
+      fake_create = ->(**args) do
+        received_redirect_url = args[:redirectUrl]
+        webhook_mp = OpenStruct.new(
+          id:                  "tr_ultrafast_redirect",
+          status:              "paid",
+          customer_id:         customer.mollie_id,
+          sequence_type:       "oneoff",
+          amount:              OpenStruct.new(value: "10.00", currency: "EUR"),
+          redirect_url:        received_redirect_url,
+          mandate_id:          nil,
+          subscription_id:     nil,
+          amount_refunded:     nil,
+          amount_remaining:    nil,
+          amount_captured:     nil,
+          amount_charged_back: nil
+        )
+        Payment.record_from_mollie(webhook_mp)
+        response
+      end
+
+      payment = Mollie::Payment.stub(:create, fake_create) do
+        @org.mollie_pay_once(amount: BigDecimal("10.00"), description: "Fast redirect")
+      end
+
+      assert_equal "https://example.com/payments/#{payment.id}", received_redirect_url
+      assert_equal payment, Payment.find(payment.id)
+      assert_equal "tr_ultrafast_redirect", payment.mollie_id
+      assert_equal "paid", payment.status
+      assert_equal "https://mollie.com/checkout/fast-redirect", payment.checkout_url
+      assert_equal 1, payment.sync_version
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ @org, :on_mollie_payment_paid, payment ]
+    ensure
+      MolliePay.configuration.default_redirect_path = previous_redirect_path
+    end
+
     test "mollie_pay_once rejects an invalid amount before calling Mollie" do
       never_called = ->(**) { flunk "Mollie::Payment.create should not be called" }
 
@@ -1364,6 +1430,121 @@ module MolliePay
       end
 
       assert hook_called, "on_mollie_sales_invoice_paid should have been called"
+    end
+
+    test "mollie_mark_invoice_paid does not double-fire hook or overwrite paid_at when webhook already marked it paid" do
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      webhook_paid_at = 2.minutes.ago.change(usec: 0)
+      hook_calls = 0
+      @org.define_singleton_method(:on_mollie_sales_invoice_paid) { |_inv| hook_calls += 1 }
+
+      fake_update = ->(id, **_attrs) do
+        # Webhook wins the issued -> paid transition while MolliePay.update_sales_invoice is in flight.
+        SalesInvoice.where(id: invoice.id).update_all(status: "paid", paid_at: webhook_paid_at, sync_version: 1)
+        fake_mollie_sales_invoice_response(id: id, status: "paid")
+      end
+
+      result = MolliePay.stub(:update_sales_invoice, fake_update) do
+        @org.mollie_mark_invoice_paid(invoice)
+      end
+
+      assert_equal "paid", result.status
+      assert_equal webhook_paid_at, result.paid_at
+      assert_equal 0, hook_calls
+    end
+
+    test "mollie_revoke_mandate followed by stale valid mandate sync keeps mandate invalid" do
+      mandate = mollie_pay_mandates(:acme_mandate)
+
+      Mollie::Customer::Mandate.stub(:delete, nil) do
+        @org.mollie_revoke_mandate(mandate)
+      end
+
+      stale = OpenStruct.new(id: mandate.mollie_id, status: "valid", method: mandate.method)
+      Mandate.record_from_mollie_mandate(stale, mandate.customer)
+
+      assert_equal "invalid", mandate.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "mollie_cancel_payment bumps sync_version and leaves already-paid payment paid" do
+      payment = mollie_pay_payments(:acme_oneoff)
+      mollie_payment = OpenStruct.new(cancelable?: true)
+
+      Mollie::Payment.stub(:get, mollie_payment) do
+        Mollie::Payment.stub(:delete, nil) do
+          @org.mollie_cancel_payment(payment)
+        end
+      end
+
+      assert_equal "canceled", payment.reload.status
+      assert_equal 1, payment.sync_version
+
+      racing_payment = Payment.create!(
+        customer:      mollie_pay_customers(:acme),
+        mollie_id:     "tr_cancel_race_paid",
+        status:        "open",
+        amount:        BigDecimal("15.00"),
+        currency:      "EUR",
+        sequence_type: "oneoff"
+      )
+      paid_version = nil
+
+      Mollie::Payment.stub(:get, mollie_payment) do
+        Mollie::Payment.stub(:delete, ->(_id) {
+          racing_payment.update_columns(status: "paid", paid_at: Time.current, sync_version: 2)
+          paid_version = 2
+          nil
+        }) do
+          result = @org.mollie_cancel_payment(racing_payment)
+          assert_equal "paid", result.status
+          assert_nil result.canceled_at
+          assert_equal paid_version, result.sync_version
+        end
+      end
+
+      assert_equal "paid", racing_payment.reload.status
+      assert_nil racing_payment.canceled_at
+      assert_equal paid_version, racing_payment.sync_version
+    end
+
+    test "mollie_cancel_subscription and mollie_swap_subscription bump sync_version" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+
+      Mollie::Customer::Subscription.stub(:update, OpenStruct.new) do
+        @org.mollie_swap_subscription(amount: BigDecimal("49.99"))
+      end
+      assert_equal 1, subscription.reload.sync_version
+
+      Mollie::Customer::Subscription.stub(:cancel, OpenStruct.new) do
+        @org.mollie_cancel_subscription
+      end
+      assert_equal 2, subscription.reload.sync_version
+      assert_equal "canceled", subscription.status
+    end
+
+    test "mollie_swap_subscription skips swap hook when subscription is canceled concurrently" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      original_amount = subscription.amount
+      original_interval = subscription.interval
+      hook_calls = 0
+
+      @org.define_singleton_method(:on_mollie_subscription_swapped) { |*_args, **_kwargs| hook_calls += 1 }
+
+      Mollie::Customer::Subscription.stub(:update, ->(*_args, **_kwargs) {
+        subscription.mark_canceled!
+        OpenStruct.new
+      }) do
+        result = @org.mollie_swap_subscription(amount: BigDecimal("49.99"), interval: "1 year")
+        assert_equal "canceled", result.status
+        assert_equal original_amount, result.amount
+        assert_equal original_interval, result.interval
+      end
+
+      assert_equal 0, hook_calls
+      assert_equal "canceled", subscription.reload.status
+      assert_equal original_amount, subscription.amount
+      assert_equal original_interval, subscription.interval
     end
 
     test "mollie_mark_invoice_paid sends correct params to Mollie" do

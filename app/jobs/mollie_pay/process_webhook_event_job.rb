@@ -7,6 +7,7 @@ module MolliePay
     queue_as :default
 
     retry_on StandardError, wait: :polynomially_longer, attempts: 5
+    retry_on MolliePay::StaleSyncError, wait: :polynomially_longer, attempts: 2
     discard_on Mollie::ResourceNotFoundError
 
     def perform(event)
@@ -23,13 +24,16 @@ module MolliePay
       # can be synced. Its current state is fetched from Mollie, as for
       # classic webhooks, rather than read from the event.
       def sync_sales_invoice(mollie_id)
-        invoice = SalesInvoice.find_by(mollie_id: mollie_id)
-
-        if invoice
-          SalesInvoice.record_from_mollie(MolliePay.sales_invoice(mollie_id), invoice.customer)
-        else
-          Rails.logger.info("[MolliePay] Discarding sales invoice event, local record not found: #{mollie_id}")
+        with_stale_sync_retry do
+          invoice = SalesInvoice.includes(customer: :owner).find_by!(mollie_id: mollie_id)
+          SalesInvoice.record_from_mollie(
+            MolliePay.sales_invoice(mollie_id),
+            invoice.customer,
+            expected_version: invoice.sync_version
+          )
         end
+      rescue ActiveRecord::RecordNotFound
+        Rails.logger.info("[MolliePay] Discarding sales invoice event, local record not found: #{mollie_id}")
       end
   end
 end

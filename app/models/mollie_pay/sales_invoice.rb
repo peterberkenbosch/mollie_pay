@@ -1,5 +1,7 @@
 module MolliePay
   class SalesInvoice < ApplicationRecord
+    include MolliePay::Syncable
+
     STATUS_DRAFT    = "draft"
     STATUS_ISSUED   = "issued"
     STATUS_PAID     = "paid"
@@ -10,8 +12,22 @@ module MolliePay
       "overdue", "payment-reversed", STATUS_CANCELED, "expired", "failed"
     ].freeze
 
-    belongs_to :customer
+    ISSUED_HOOK_FROM = [ STATUS_DRAFT, "issuing" ].freeze
 
+    ALLOWED_FROM = {
+      STATUS_DRAFT       => [].freeze,
+      "issuing"          => [ STATUS_DRAFT ].freeze,
+      STATUS_ISSUED      => [ STATUS_DRAFT, "issuing", "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "pending-payment"  => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "overdue"          => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", STATUS_PAID, "payment-reversed" ].freeze,
+      STATUS_PAID        => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", "payment-reversed" ].freeze,
+      "payment-reversed" => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID ].freeze,
+      STATUS_CANCELED    => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "expired"          => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "failed"           => [ STATUS_DRAFT, "issuing" ].freeze
+    }.freeze
+
+    belongs_to :customer
 
     validates :mollie_id, presence: true, uniqueness: true
     validates :status,    inclusion: { in: STATUSES }
@@ -24,37 +40,50 @@ module MolliePay
     scope :paid,    -> { where(status: STATUS_PAID) }
     scope :overdue, -> { where(status: STATUS_ISSUED).where("due_at < ?", Time.current) }
 
-    def self.record_from_mollie(mollie_si, customer)
-      invoice = find_or_initialize_by(mollie_id: mollie_si.id)
-      previous_status = invoice.status
-
+    def self.record_from_mollie(mollie_si, customer, expected_version: UNTRACKED)
+      invoice  = find_or_initialize_by(mollie_id: mollie_si.id)
       amount   = mollie_si.total_amount ? mollie_value_to_decimal(mollie_si.total_amount) : nil
       currency = mollie_si.total_amount&.currency
 
-      invoice.update!(
-        customer:             customer,
-        status:               mollie_si.status,
-        invoice_number:       mollie_si.invoice_number,
-        amount:               amount,
-        currency:             currency,
-        recipient_identifier: mollie_si.recipient_identifier,
-        memo:                 mollie_si.memo,
-        issued_at:            invoice.issued_at || mollie_si.issued_at,
-        paid_at:              invoice.paid_at || mollie_si.paid_at,
-        due_at:               mollie_si.due_at
+      invoice, outcome = sync_from_mollie(
+        invoice,
+        target_status:          mollie_si.status,
+        attributes:             {
+          customer_id:          customer.id,
+          invoice_number:       mollie_si.invoice_number,
+          amount:               amount,
+          currency:             currency,
+          recipient_identifier: mollie_si.recipient_identifier,
+          memo:                 mollie_si.memo,
+          due_at:               mollie_si.due_at
+        },
+        coalesce_attributes:    {
+          issued_at: mollie_si.issued_at,
+          paid_at:   mollie_si.paid_at
+        },
+        association_attributes: { customer: customer },
+        expected_version:       expected_version,
+        transition_groups:      transition_groups_for(mollie_si.status)
       )
 
-      if invoice.status != previous_status
-        notify_billable(invoice, previous_status)
-      end
-
+      notify_billable(invoice, customer, status: mollie_si.status) if %i[ inserted transitioned ].include?(outcome)
       invoice
-    rescue ActiveRecord::RecordNotUnique
-      find_by!(mollie_id: mollie_si.id)
     end
 
     def mollie_record
       Mollie::SalesInvoice.get(mollie_id)
+    end
+
+    def mark_paid!
+      now = Time.current
+      updated = conditional_sync_update!(
+        from_status:         STATUS_ISSUED,
+        attributes:          { status: STATUS_PAID },
+        coalesce_attributes: { paid_at: now },
+        now:                 now
+      )
+      yield self if updated && block_given?
+      self
     end
 
     def draft?
@@ -80,14 +109,21 @@ module MolliePay
       MolliePay.mollie_amount(amount, currency: currency)
     end
 
-    private_class_method def self.notify_billable(invoice, previous_status)
-      billable = invoice.customer.owner
-
-      if invoice.status == STATUS_ISSUED && previous_status != STATUS_ISSUED
-        NotifyBillableJob.perform_later(billable, :on_mollie_sales_invoice_issued, invoice)
+    private_class_method def self.transition_groups_for(status)
+      if status == STATUS_ISSUED
+        [
+          { from: ISSUED_HOOK_FROM, outcome: :transitioned },
+          { from: ALLOWED_FROM.fetch(STATUS_ISSUED) - ISSUED_HOOK_FROM, outcome: :transitioned_silently }
+        ]
       end
+    end
 
-      if invoice.status == STATUS_PAID && previous_status != STATUS_PAID
+    private_class_method def self.notify_billable(invoice, customer, status: invoice.status)
+      billable = customer.owner
+
+      if status == STATUS_ISSUED
+        NotifyBillableJob.perform_later(billable, :on_mollie_sales_invoice_issued, invoice)
+      elsif status == STATUS_PAID
         NotifyBillableJob.perform_later(billable, :on_mollie_sales_invoice_paid, invoice)
       end
     end
