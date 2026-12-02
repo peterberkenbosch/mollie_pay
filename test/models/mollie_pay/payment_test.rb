@@ -274,10 +274,476 @@ module MolliePay
       assert_equal "paid", payment.status
     end
 
+    test "ALLOWED_FROM keys match STATUSES and contain no self-edges" do
+      assert_equal Payment::STATUSES.sort, Payment::ALLOWED_FROM.keys.sort
+
+      Payment::ALLOWED_FROM.each do |status, predecessors|
+        assert_not_includes predecessors, status, "#{status} must not allow self-transition"
+      end
+    end
+
+    test "record_from_mollie advances through open, pending, authorized, and paid" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_oneoff)
+      assert_equal "open", existing.status
+      assert_equal 0, existing.sync_version
+
+      pending_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "pending", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+      Payment.record_from_mollie(pending_mp)
+      existing.reload
+      assert_equal "pending", existing.status
+      assert_equal 1, existing.sync_version
+      assert_no_enqueued_jobs only: NotifyBillableJob
+
+      authorized_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "authorized", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+      Payment.record_from_mollie(authorized_mp)
+      existing.reload
+      assert_equal "authorized", existing.status
+      assert_not_nil existing.authorized_at
+      assert_equal 2, existing.sync_version
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_authorized, existing ]
+
+      original_authorized_at = existing.authorized_at
+      clear_enqueued_jobs
+
+      paid_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+      Payment.record_from_mollie(paid_mp)
+      existing.reload
+      assert_equal "paid", existing.status
+      assert_not_nil existing.paid_at
+      assert_equal original_authorized_at, existing.authorized_at
+      assert_equal 3, existing.sync_version
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, existing ]
+    end
+
+    test "record_from_mollie transitions open directly to paid once" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_oneoff)
+      paid_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+
+      Payment.record_from_mollie(paid_mp)
+      existing.reload
+      assert_equal "paid", existing.status
+      assert_not_nil existing.paid_at
+      assert_equal 1, existing.sync_version
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, existing ]
+
+      original_paid_at = existing.paid_at
+      travel 5.minutes do
+        Payment.record_from_mollie(paid_mp)
+      end
+
+      assert_equal original_paid_at, existing.reload.paid_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+    end
+
+    test "record_from_mollie transitions authorized to canceled, expired, and failed" do
+      customer = mollie_pay_customers(:acme)
+      transitions = {
+        "canceled" => [ :canceled_at, :on_mollie_payment_canceled ],
+        "expired"  => [ :expired_at, :on_mollie_payment_expired ],
+        "failed"   => [ :failed_at, :on_mollie_payment_failed ]
+      }
+
+      transitions.each do |target_status, (timestamp_col, expected_hook)|
+        clear_enqueued_jobs
+        authorized_at = 1.hour.ago.change(usec: 0)
+        payment = Payment.create!(
+          customer: customer, mollie_id: "tr_auth_to_#{target_status}",
+          status: "authorized", authorized_at: authorized_at,
+          amount: BigDecimal("50.00"), currency: "EUR", sequence_type: "oneoff"
+        )
+        mp = stub_mollie_payment(
+          id: payment.mollie_id, status: target_status, customer_id: customer.mollie_id,
+          sequence_type: "oneoff", amount_value: "50.00", amount_currency: "EUR"
+        )
+
+        Payment.record_from_mollie(mp)
+        payment.reload
+
+        assert_equal target_status, payment.status
+        assert_not_nil payment.public_send(timestamp_col)
+        assert_equal authorized_at, payment.authorized_at
+        assert_equal 1, payment.sync_version
+        assert_enqueued_jobs 1, only: NotifyBillableJob
+        assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, expected_hook, payment ]
+
+        first_timestamp = payment.public_send(timestamp_col)
+        travel 5.minutes do
+          Payment.record_from_mollie(mp)
+        end
+        assert_equal first_timestamp, payment.reload.public_send(timestamp_col)
+        assert_enqueued_jobs 1, only: NotifyBillableJob
+      end
+    end
+
+    test "record_from_mollie ignores stale status responses on terminal payments without side effects" do
+      customer = mollie_pay_customers(:acme)
+      terminal_statuses = {
+        "paid"     => :paid_at,
+        "canceled" => :canceled_at,
+        "failed"   => :failed_at,
+        "expired"  => :expired_at
+      }
+
+      terminal_statuses.each do |terminal_status, timestamp_col|
+        %w[ open pending authorized ].each do |stale_status|
+          clear_enqueued_jobs
+          recorded_at = 1.hour.ago.change(usec: 0)
+          payment = Payment.create!(
+            customer: customer, mollie_id: "tr_#{terminal_status}_vs_#{stale_status}",
+            status: terminal_status, timestamp_col => recorded_at,
+            amount: BigDecimal("10.00"), currency: "EUR", sequence_type: "first",
+            amount_refunded: BigDecimal("2.00"), amount_charged_back: BigDecimal("0.00"),
+            sync_version: 2
+          )
+
+          stale_mp = stub_mollie_payment(
+            id: payment.mollie_id, status: stale_status, customer_id: customer.mollie_id,
+            sequence_type: "first", amount_value: "99.00", amount_currency: "EUR",
+            mandate_id: "mdt_pending_stale",
+            amount_refunded: OpenStruct.new(value: "0.00", currency: "EUR"),
+            amount_charged_back: OpenStruct.new(value: "5.00", currency: "EUR")
+          )
+
+          mandate_refreshed = false
+          chargeback_synced = false
+
+          Mandate.stub(:refresh_pending_from_mollie_payment, ->(*) { mandate_refreshed = true }) do
+            Chargeback.stub(:sync_for_payment, ->(*) { chargeback_synced = true }) do
+              result = Payment.record_from_mollie(stale_mp)
+              assert_equal terminal_status, result.status
+              assert_not result.changed?, "returned record must not have dirty attributes"
+
+              [ 0, nil ].each do |version|
+                result = Payment.record_from_mollie(stale_mp, expected_version: version)
+                assert_equal terminal_status, result.status
+                assert_not result.changed?, "returned record must not have dirty attributes"
+              end
+            end
+          end
+
+          payment.reload
+          assert_equal terminal_status, payment.status
+          assert_equal recorded_at, payment.public_send(timestamp_col)
+          assert_equal BigDecimal("10.00"), payment.amount
+          assert_equal BigDecimal("2.00"), payment.amount_refunded
+          assert_equal BigDecimal("0.00"), payment.amount_charged_back
+          assert_equal 2, payment.sync_version
+          assert_no_enqueued_jobs only: NotifyBillableJob
+          assert_not mandate_refreshed
+          assert_not chargeback_synced
+        end
+      end
+    end
+
+    test "record_from_mollie same-status paid updates explicit amounts, syncs chargebacks in both directions, and refreshes pending mandates" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_first)
+      assert_equal "paid", existing.status
+      assert_equal 0, existing.sync_version
+
+      # 0 -> 5.00 chargeback + explicit amount updates + pending mandate refresh
+      charged_back_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "first", amount_value: "10.00", amount_currency: "EUR",
+        mandate_id: "mdt_first123",
+        amount_refunded: OpenStruct.new(value: "1.00", currency: "EUR"),
+        amount_remaining: OpenStruct.new(value: "4.00", currency: "EUR"),
+        amount_captured: OpenStruct.new(value: "10.00", currency: "EUR"),
+        amount_charged_back: OpenStruct.new(value: "5.00", currency: "EUR")
+      )
+
+      mandate_calls = 0
+      chargeback_calls = 0
+      Mandate.stub(:refresh_pending_from_mollie_payment, ->(*) { mandate_calls += 1 }) do
+        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
+          Payment.record_from_mollie(charged_back_mp)
+        end
+      end
+
+      existing.reload
+      assert_equal BigDecimal("1.00"), existing.amount_refunded
+      assert_equal BigDecimal("4.00"), existing.amount_remaining
+      assert_equal BigDecimal("10.00"), existing.amount_captured
+      assert_equal BigDecimal("5.00"), existing.amount_charged_back
+      assert_equal 1, existing.sync_version
+      assert_equal 1, mandate_calls
+      assert_equal 1, chargeback_calls
+      assert_no_enqueued_jobs only: NotifyBillableJob
+
+      # nil amounts preserve existing DB values without triggering chargeback sync
+      omitted_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "first", amount_value: "10.00", amount_currency: "EUR"
+      )
+      Mandate.stub(:refresh_pending_from_mollie_payment, nil) do
+        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
+          Payment.record_from_mollie(omitted_mp)
+        end
+      end
+
+      existing.reload
+      assert_equal BigDecimal("1.00"), existing.amount_refunded
+      assert_equal BigDecimal("4.00"), existing.amount_remaining
+      assert_equal BigDecimal("10.00"), existing.amount_captured
+      assert_equal BigDecimal("5.00"), existing.amount_charged_back
+      assert_equal 2, existing.sync_version
+      assert_equal 1, chargeback_calls
+
+      # 5.00 -> 0.00 chargeback reversal triggers chargeback sync
+      reversed_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "first", amount_value: "10.00", amount_currency: "EUR",
+        amount_charged_back: OpenStruct.new(value: "0.00", currency: "EUR")
+      )
+      Mandate.stub(:refresh_pending_from_mollie_payment, nil) do
+        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
+          Payment.record_from_mollie(reversed_mp)
+        end
+      end
+
+      existing.reload
+      assert_equal BigDecimal("0.00"), existing.amount_charged_back
+      assert_equal 3, existing.sync_version
+      assert_equal 2, chargeback_calls
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie fires paid hook once when two concurrent writers observe open to paid" do
+      customer = mollie_pay_customers(:acme)
+      payment = mollie_pay_payments(:acme_oneoff)
+      stale = Payment.find_by!(mollie_id: payment.mollie_id)
+      paid_mp = stub_mollie_payment(
+        id: payment.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+
+      Payment.record_from_mollie(paid_mp)
+      Payment.stub(:find_or_initialize_by, stale) do
+        Payment.record_from_mollie(paid_mp)
+      end
+
+      assert_equal "paid", payment.reload.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, payment ]
+    end
+
+    test "record_from_mollie raises StaleSyncError on tracked paid version mismatch when attributes differ" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_first)
+      existing.update!(sync_version: 2, amount_refunded: BigDecimal("0.00"))
+
+      mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "first", amount_value: "10.00", amount_currency: "EUR",
+        amount_refunded: OpenStruct.new(value: "5.00", currency: "EUR")
+      )
+
+      assert_raises(MolliePay::StaleSyncError) do
+        Payment.record_from_mollie(mp, expected_version: 1)
+      end
+
+      existing.reload
+      assert_equal BigDecimal("0.00"), existing.amount_refunded
+      assert_equal 2, existing.sync_version
+    end
+
+    test "record_from_mollie returns reloaded row on tracked paid version mismatch when snapshot already converged" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_first)
+      existing.update!(sync_version: 2, amount_refunded: BigDecimal("5.00"))
+
+      mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "first", amount_value: "10.00", amount_currency: "EUR",
+        amount_refunded: OpenStruct.new(value: "5.00", currency: "EUR")
+      )
+
+      mandate_called = false
+      result = Mandate.stub(:refresh_pending_from_mollie_payment, ->(*) { mandate_called = true }) do
+        Payment.record_from_mollie(mp, expected_version: 1)
+      end
+
+      assert_equal existing.id, result.id
+      assert_not result.changed?
+      assert_equal 2, existing.reload.sync_version
+      assert_not mandate_called
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie raises StaleSyncError when expected_version nil finds existing non-stale row with differing attributes" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_oneoff)
+
+      mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+
+      assert_raises(MolliePay::StaleSyncError) do
+        Payment.record_from_mollie(mp, expected_version: nil)
+      end
+
+      assert_equal "open", existing.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie raises RecordNotFound when expected_version is an Integer and row was deleted mid-flight" do
+      customer = mollie_pay_customers(:acme)
+      mp = stub_mollie_payment(
+        id: "tr_deleted_mid_flight", status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "25.00", amount_currency: "EUR"
+      )
+
+      assert_raises(ActiveRecord::RecordNotFound) do
+        Payment.record_from_mollie(mp, expected_version: 0)
+      end
+
+      assert_not Payment.exists?(mollie_id: "tr_deleted_mid_flight")
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "record_from_mollie recovers from mollie_id uniqueness validation race and preserves paid status" do
+      customer = mollie_pay_customers(:acme)
+      winner = Payment.create!(
+        customer: customer, mollie_id: "tr_race_taken",
+        status: "open", amount: BigDecimal("25.00"), currency: "EUR", sequence_type: "oneoff"
+      )
+      paid_mp = stub_mollie_payment(
+        id: winner.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "25.00", amount_currency: "EUR"
+      )
+
+      # Tracked expected_version: nil raises StaleSyncError for job retry
+      Payment.stub(:find_or_initialize_by, ->(_) { Payment.new(mollie_id: winner.mollie_id) }) do
+        assert_raises(MolliePay::StaleSyncError) do
+          Payment.record_from_mollie(paid_mp, expected_version: nil)
+        end
+      end
+      assert_equal "open", winner.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+
+      # Direct untracked caller upgrades winner to paid and fires paid hook once
+      result = Payment.stub(:find_or_initialize_by, ->(_) { Payment.new(mollie_id: winner.mollie_id) }) do
+        Payment.record_from_mollie(paid_mp)
+      end
+
+      assert_equal winner.id, result.id
+      assert_equal "paid", winner.reload.status
+      assert_not_nil winner.paid_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, winner ]
+    end
+
+    test "record_from_mollie recovers from database RecordNotUnique insert race and preserves paid status" do
+      customer = mollie_pay_customers(:acme)
+      winner = Payment.create!(
+        customer: customer, mollie_id: "tr_race_db_unique",
+        status: "open", amount: BigDecimal("25.00"), currency: "EUR", sequence_type: "oneoff"
+      )
+      paid_mp = stub_mollie_payment(
+        id: winner.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "25.00", amount_currency: "EUR"
+      )
+
+      # Simulate validation passing before winner's INSERT commits so SQLite raises RecordNotUnique
+      new_unvalidated = ->(_) do
+        record = Payment.new(mollie_id: winner.mollie_id)
+        record.define_singleton_method(:valid?) { |*| true }
+        record
+      end
+
+      Payment.stub(:find_or_initialize_by, new_unvalidated) do
+        assert_raises(MolliePay::StaleSyncError) do
+          Payment.record_from_mollie(paid_mp, expected_version: nil)
+        end
+      end
+      assert_equal "open", winner.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+
+      result = Payment.stub(:find_or_initialize_by, new_unvalidated) do
+        Payment.record_from_mollie(paid_mp)
+      end
+
+      assert_equal winner.id, result.id
+      assert_equal "paid", winner.reload.status
+      assert_not_nil winner.paid_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_paid, winner ]
+    end
+
+    test "record_from_mollie validates status and amount on existing rows" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_oneoff)
+
+      invalid_status_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "nonsense", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+      assert_raises(ActiveRecord::RecordInvalid) { Payment.record_from_mollie(invalid_status_mp) }
+
+      zero_amount_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "0.00", amount_currency: "EUR"
+      )
+      assert_raises(ActiveRecord::RecordInvalid) { Payment.record_from_mollie(zero_amount_mp) }
+
+      five_decimal_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "paid", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "10.12345", amount_currency: "EUR"
+      )
+      assert_raises(ActiveRecord::RecordInvalid) { Payment.record_from_mollie(five_decimal_mp) }
+
+      assert_equal "open", existing.reload.status
+      assert_equal BigDecimal("75.00"), existing.amount
+      assert_equal 0, existing.sync_version
+    end
+
+    test "mark_canceled! transitions open and authorized payments, bumps sync_version, and preserves canceled_at and paid status" do
+      open_payment = mollie_pay_payments(:acme_oneoff)
+      open_payment.mark_canceled!
+      assert_equal "canceled", open_payment.status
+      assert_not_nil open_payment.canceled_at
+      assert_equal 1, open_payment.sync_version
+
+      original_canceled_at = open_payment.canceled_at
+      travel 5.minutes do
+        open_payment.mark_canceled!
+      end
+      assert_equal original_canceled_at, open_payment.canceled_at
+      assert_equal 1, open_payment.sync_version
+
+      authorized_payment = mollie_pay_payments(:acme_authorized)
+      authorized_payment.mark_canceled!
+      assert_equal "canceled", authorized_payment.status
+      assert_not_nil authorized_payment.canceled_at
+      assert_equal 1, authorized_payment.sync_version
+
+      paid_payment = mollie_pay_payments(:acme_first)
+      paid_payment.mark_canceled!
+      assert_equal "paid", paid_payment.status
+      assert_nil paid_payment.canceled_at
+      assert_equal 0, paid_payment.sync_version
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,
-                            subscription_id: nil, amount_refunded: nil, amount_remaining: nil,
+                            mandate_id: nil, subscription_id: nil, amount_refunded: nil, amount_remaining: nil,
                             amount_captured: nil, amount_charged_back: nil)
       amount = OpenStruct.new(value: amount_value, currency: amount_currency)
       OpenStruct.new(
@@ -286,7 +752,7 @@ module MolliePay
         customer_id:         customer_id,
         sequence_type:       sequence_type,
         amount:              amount,
-        mandate_id:          nil,
+        mandate_id:          mandate_id,
         subscription_id:     subscription_id,
         amount_refunded:     amount_refunded,
         amount_remaining:    amount_remaining,
