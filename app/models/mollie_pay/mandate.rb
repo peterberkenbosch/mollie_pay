@@ -1,6 +1,13 @@
 module MolliePay
   class Mandate < ApplicationRecord
-    STATUSES = %w[ pending valid invalid ].freeze
+    include MolliePay::Syncable
+
+    STATUSES     = %w[ pending valid invalid ].freeze
+    ALLOWED_FROM = {
+      "pending" => [].freeze,
+      "valid"   => %w[ pending ].freeze,
+      "invalid" => %w[ pending valid ].freeze
+    }.freeze
 
     belongs_to :customer
 
@@ -15,20 +22,25 @@ module MolliePay
       mandate = find_or_initialize_by(mollie_id: mollie_mandate.id)
 
       if mandate.new_record?
-        mandate.update!(
+        mandate.assign_attributes(
           customer:    customer,
           status:      mollie_mandate.status,
           method:      mollie_mandate.method,
           mandated_at: mollie_mandate.status == "valid" ? Time.current : nil
         )
-        became_valid = mandate.valid_status?
-      else
-        mandate.update!(customer: customer, method: mollie_mandate.method)
-        became_valid = mandate.record_status(mollie_mandate.status)
-      end
 
-      NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate) if became_valid
-      mandate
+        mandate, insert_result = save_new_mollie_record(mandate)
+        if insert_result == :inserted
+          if mandate.valid_status?
+            NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
+          end
+          mandate
+        else
+          sync_existing_mandate(mandate, mollie_mandate, customer)
+        end
+      else
+        sync_existing_mandate(mandate, mollie_mandate, customer)
+      end
     end
 
     def self.record_from_mollie_payment(payment, mollie_payment = nil)
@@ -59,23 +71,26 @@ module MolliePay
     # mandate to valid. The move is one conditional UPDATE, so when the refresh
     # job and a payment webhook both saw the mandate pending, only one of them
     # fires on_mollie_mandate_created. Mollie never takes a valid mandate back
-    # to pending, so a pending answer that lands after valid is stale.
+    # to pending or revives an invalid mandate, so stale answers are ignored.
     def record_status(mollie_status)
-      unsettled = self.class.where(id: id).where.not(status: "valid")
-      became_valid = false
+      assign_attributes(status: mollie_status)
+      validate!
 
-      case mollie_status
-      when "valid"
-        now = Time.current
-        became_valid = unsettled.update_all([ "status = ?, mandated_at = COALESCE(mandated_at, ?), updated_at = ?", "valid", now, now ]) == 1
-      when "pending"
-        unsettled.update_all(status: "pending", updated_at: Time.current)
-      else
-        update!(status: mollie_status)
-      end
+      coalesce_attributes = mollie_status == "valid" ? { mandated_at: Time.current } : {}
+      outcome = self.class.sync_existing_record(
+        self,
+        target_status:       mollie_status,
+        attributes:          {},
+        coalesce_attributes: coalesce_attributes
+      )
 
+      outcome == :transitioned && valid_status?
+    end
+
+    def mark_invalid!
+      sql = self.class.build_sync_update_sql(attributes: { status: "invalid" })
+      self.class.where(id: id, status: ALLOWED_FROM.fetch("invalid")).update_all(sql)
       reload
-      became_valid
     end
 
     def valid_status?
@@ -84,6 +99,30 @@ module MolliePay
 
     def pending?
       status == "pending"
+    end
+
+    private_class_method def self.sync_existing_mandate(mandate, mollie_mandate, customer)
+      attrs = {
+        customer_id: customer.id,
+        method:      mollie_mandate.method
+      }
+
+      mandate.assign_attributes(attrs.merge(customer: customer, status: mollie_mandate.status))
+      mandate.validate!
+
+      coalesce_attributes = mollie_mandate.status == "valid" ? { mandated_at: Time.current } : {}
+      outcome = sync_existing_record(
+        mandate,
+        target_status:       mollie_mandate.status,
+        attributes:          attrs,
+        coalesce_attributes: coalesce_attributes
+      )
+
+      if outcome == :transitioned && mandate.valid_status?
+        NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
+      end
+
+      mandate
     end
   end
 end
