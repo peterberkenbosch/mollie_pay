@@ -5,6 +5,8 @@ class MolliePay::MollieAmountTest < ActiveSupport::TestCase
     assert_equal({ currency: "EUR", value: "10.00" }, MolliePay.mollie_amount(BigDecimal("10")))
     assert_equal({ currency: "EUR", value: "10.10" }, MolliePay.mollie_amount(BigDecimal("10.1")))
     assert_equal({ currency: "EUR", value: "0.05" }, MolliePay.mollie_amount(BigDecimal("0.05")))
+    assert_equal({ currency: "EUR", value: "0.00" }, MolliePay.mollie_amount(BigDecimal("0")))
+    assert_equal({ currency: "EUR", value: "0.00" }, MolliePay.mollie_amount(0))
   end
 
   test "rounds half up, where a float would round down" do
@@ -16,6 +18,7 @@ class MolliePay::MollieAmountTest < ActiveSupport::TestCase
   test "sends zero-decimal currencies without decimals" do
     assert_equal({ currency: "JPY", value: "1000" }, MolliePay.mollie_amount(BigDecimal("1000"), currency: "JPY"))
     assert_equal({ currency: "ISK", value: "1001" }, MolliePay.mollie_amount(BigDecimal("1000.5"), currency: "ISK"))
+    assert_equal({ currency: "JPY", value: "0" }, MolliePay.mollie_amount(BigDecimal("0"), currency: "JPY"))
   end
 
   test "refuses amounts that are not finite or have too many digits" do

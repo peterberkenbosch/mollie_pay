@@ -334,6 +334,42 @@ module MolliePay
       MolliePay.configuration.default_redirect_path = previous_redirect_path
     end
 
+    test "mollie_pay_first allows a zero-amount payment and sends 0.00 to Mollie" do
+      received_args = nil
+      response = fake_mollie_payment(id: "tr_first_zero")
+      fake_create = ->(**args) { received_args = args; response }
+
+      payment = Mollie::Payment.stub(:create, fake_create) do
+        @org.mollie_pay_first(
+          amount: BigDecimal("0"),
+          description: "Card mandate",
+          redirect_url: "https://example.com/return",
+          method: "creditcard"
+        )
+      end
+
+      assert_equal({ currency: "EUR", value: "0.00" }, received_args[:amount])
+      assert_equal "first", received_args[:sequenceType]
+      assert_equal "creditcard", received_args[:method]
+      assert_equal "tr_first_zero", payment.mollie_id
+      assert_equal BigDecimal("0"), payment.reload.amount
+      assert_equal "first", payment.sequence_type
+    end
+
+    test "mollie_pay_first rejects negative and nil amounts before calling Mollie" do
+      never_called = ->(**) { flunk "Mollie::Payment.create should not be called" }
+
+      [ BigDecimal("-0.01"), nil ].each do |invalid_amount|
+        assert_no_difference -> { Payment.count } do
+          Mollie::Payment.stub(:create, never_called) do
+            assert_raises(ActiveRecord::RecordInvalid) do
+              @org.mollie_pay_first(amount: invalid_amount, description: "Invalid", redirect_url: "https://example.com/return")
+            end
+          end
+        end
+      end
+    end
+
     test "mollie_pay_once rejects an invalid amount before calling Mollie" do
       never_called = ->(**) { flunk "Mollie::Payment.create should not be called" }
 

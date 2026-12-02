@@ -38,7 +38,9 @@ module MolliePay
     validates :mollie_id,     uniqueness: true, allow_nil: true
     validates :status,        inclusion: { in: STATUSES }
     validates :sequence_type, inclusion: { in: SEQUENCE_TYPES }
-    validates :amount,        presence: true, numericality: { greater_than: 0 }
+    validates :amount,        presence: true
+    validates :amount,        numericality: { greater_than_or_equal_to: 0 }, if: :first_payment?
+    validates :amount,        numericality: { greater_than: 0 }, unless: :first_payment?
     validate  :amount_within_precision
     validates :currency,      presence: true
 

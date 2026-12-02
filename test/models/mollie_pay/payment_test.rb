@@ -862,6 +862,82 @@ module MolliePay
       assert_equal 1, payment.sync_version
     end
 
+    test "allows zero amount only for first payments and rejects negative or non-first zero amounts" do
+      customer = mollie_pay_customers(:acme)
+
+      zero_first = Payment.new(customer: customer, mollie_id: "tr_zero_first_valid", amount: BigDecimal("0"), currency: "EUR", sequence_type: "first")
+      assert zero_first.valid?
+      zero_first.save!
+      assert_equal BigDecimal("0"), zero_first.reload.amount
+
+      negative_first = Payment.new(customer: customer, amount: BigDecimal("-0.01"), currency: "EUR", sequence_type: "first")
+      assert_not negative_first.valid?
+      assert_not_empty negative_first.errors[:amount]
+
+      five_decimal_first = Payment.new(customer: customer, amount: BigDecimal("0.00001"), currency: "EUR", sequence_type: "first")
+      assert_not five_decimal_first.valid?
+      assert_not_empty five_decimal_first.errors[:amount]
+
+      nil_first = Payment.new(customer: customer, amount: nil, currency: "EUR", sequence_type: "first")
+      assert_not nil_first.valid?
+      assert_not_empty nil_first.errors[:amount]
+
+      [ "oneoff", "recurring", nil ].each do |seq|
+        zero_payment = Payment.new(customer: customer, amount: BigDecimal("0"), currency: "EUR", sequence_type: seq)
+        assert_not zero_payment.valid?, "expected zero amount to be invalid for sequence_type=#{seq.inspect}"
+        assert_not_empty zero_payment.errors[:amount]
+      end
+    end
+
+    test "record_from_mollie syncs zero-amount first payment to paid and records mandate" do
+      customer = mollie_pay_customers(:acme)
+      open_mp = stub_mollie_payment(
+        id: "tr_zero_first_sync",
+        status: "open",
+        customer_id: customer.mollie_id,
+        sequence_type: "first",
+        amount_value: "0.00",
+        amount_currency: "EUR"
+      )
+
+      payment = Payment.record_from_mollie(open_mp)
+      assert_equal BigDecimal("0"), payment.amount
+      assert_equal "open", payment.status
+      assert_equal "first", payment.sequence_type
+
+      paid_mp = stub_mollie_payment(
+        id: "tr_zero_first_sync",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "first",
+        amount_value: "0.00",
+        amount_currency: "EUR",
+        mandate_id: "mdt_zero_card"
+      )
+      mandate_recorded_with = nil
+
+      Mandate.stub(:record_from_mollie_payment, ->(p, mp) { mandate_recorded_with = [ p, mp ] }) do
+        Payment.record_from_mollie(paid_mp)
+      end
+
+      assert_equal "paid", payment.reload.status
+      assert_equal BigDecimal("0"), payment.amount
+      assert_not_nil payment.paid_at
+      assert_equal [ payment, paid_mp ], mandate_recorded_with
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_first_payment_paid, payment ]
+
+      zero_recurring = stub_mollie_payment(
+        id: "tr_zero_recurring_reject",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "0.00",
+        amount_currency: "EUR"
+      )
+      assert_raises(ActiveRecord::RecordInvalid) { Payment.record_from_mollie(zero_recurring) }
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,
