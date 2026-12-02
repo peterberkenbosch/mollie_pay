@@ -25,6 +25,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   key and how to rotate it.
 
 ### Fixed
+- Out-of-order Mollie responses no longer move synced statuses backwards or fire
+  duplicate transition hooks for payments, subscriptions, refunds, sales
+  invoices, mandates, and chargebacks. `MolliePay::Syncable` enforces allowed
+  status transitions and write-once timestamps in a single conditional SQL
+  `UPDATE` with no database lock held across Mollie API calls, while
+  `ProcessWebhookJob` and `ProcessWebhookEventJob` check an explicit
+  `sync_version` counter on payments, subscriptions, and sales invoices and
+  re-fetch when another writer updates the row mid-flight. Upgrading requires
+  installing and running the new migration before deploying updated workers:
+  `bin/rails mollie_pay:install:migrations db:migrate`.
 - `SalesInvoice.record_from_mollie` keeps `issued_at` and `paid_at` once set,
   as `Payment` does. A response fetched before the invoice was paid but saved
   after it no longer clears `paid_at`.

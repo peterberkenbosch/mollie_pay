@@ -46,7 +46,7 @@ A `pending` answer goes through the same `where.not(status: "valid")` scope, so 
 ## Prevention
 
 - Before adding a second job, retry path or callback that writes a record whose status drives a hook, check how the hook decides it fired. An in-memory "previous status" comparison is only safe with a single writer.
-- `Payment.record_from_mollie`, `Subscription.record_from_mollie`, `Refund.record_from_mollie` and `SalesInvoice.record_from_mollie` still use an in-memory `previous_status`. Today their only writer is the webhook job, but Mollie can deliver the same webhook twice and a queue can run both at once. If one of them gains a second writer, move its transition to a conditional `update_all` the same way.
+- `Payment`, `Subscription`, `Refund`, `SalesInvoice`, `Mandate`, and `Chargeback` now all enforce transitions in SQL (via `MolliePay::Syncable` + `ALLOWED_FROM` on the five status models, and `WHERE reversed_at IS NULL` on `Chargeback`). Models with reversible cycles or mutable same-status fields (`Payment`, `Subscription`, `SalesInvoice`) also carry an explicit integer `sync_version` column checked by `ProcessWebhookJob` and `ProcessWebhookEventJob` with uncached bounded re-fetch on conflict (never named `lock_version`). Any new synced model should follow the same pattern.
 - Do not reach for `lock!` to fix this in the engine. It is a no-op on SQLite.
 
 ## Related Issues

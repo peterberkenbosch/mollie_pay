@@ -81,8 +81,14 @@ Hooks fire **only on actual state changes**. For most models this means status
 transitions. For chargebacks, it means new records (`new_record?` before save)
 or newly reversed chargebacks (`reversed_at` changing from nil to a value).
 
-If Mollie sends the same webhook multiple times (which it does routinely), the
-local record is updated but hooks are not re-triggered.
+If Mollie sends the same webhook multiple times (which it does routinely), or
+two webhook workers finish out of order, local statuses never move backwards and
+hooks do not re-trigger. Each synced model enforces allowed status transitions
+and write-once timestamps in a single conditional SQL `UPDATE` with no database
+lock held across Mollie API calls. For models with reversible transitions or
+mutable fields (`Payment`, `Subscription`, and `SalesInvoice`), webhook jobs
+check `sync_version` before fetching from Mollie and re-fetch if another writer
+updated the row while the request was in flight.
 
 Each hook runs in its own `MolliePay::NotifyBillableJob`, enqueued after the
 record is saved. When your hook raises, for example because `mollie_subscribe`

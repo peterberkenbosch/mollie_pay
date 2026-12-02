@@ -95,18 +95,32 @@ from the API. The API key is the verification — no signature needed.
 Mollie webhooks, check Mollie's dashboard. If you need to know why a payment is
 in a certain state, check the domain model's status and transition timestamps.
 
-**Idempotency:** `record_from_mollie` uses `find_or_initialize_by(mollie_id:)` +
-`previous_status` check. Hooks fire only on actual status transitions. Transition
-timestamps are set once, never overwritten. Each hook runs in its own
-`NotifyBillableJob`, enqueued after the record is saved, so a hook that raises is
-retried by that job. The webhook job's retry would find no transition left and
-skip it. Hooks are therefore at-least-once; host app hooks must be idempotent.
+**Idempotency and stale-response protection:** `Payment`, `Subscription`,
+`Refund`, `SalesInvoice`, and `Mandate` include `MolliePay::Syncable` and define
+transitive `ALLOWED_FROM` status transition tables. Existing-row updates run
+through conditional SQL `UPDATE` statements (`update_all` with `COALESCE` for
+write-once timestamps) after upfront `validate!`, so the database atomically
+arbitrates both stale status rejection and which writer enqueues
+`NotifyBillableJob` without holding a database lock across Mollie API calls. For
+versioned models with cycles or mutable fields (`Payment`, `Subscription`,
+`SalesInvoice`), `ProcessWebhookJob` and `ProcessWebhookEventJob` read
+`sync_version` before calling Mollie, pass `expected_version:`, and retry
+uncached up to 3 total attempts on `MolliePay::StaleSyncError` (with ActiveJob
+`retry_on MolliePay::StaleSyncError` capped at 2 attempts). Already-converged
+snapshots and strictly stale statuses short-circuit without re-fetching. Each
+hook runs in its own `NotifyBillableJob`, enqueued after the database write, so
+hooks remain at-least-once and must be idempotent.
 
-**Concurrent INSERT race:** `Payment.record_from_mollie` and
-`Refund.record_from_mollie` rescue `ActiveRecord::RecordNotUnique` and fall back
-to `find_by!`, matching the existing `Subscription.record_from_mollie` pattern.
-This handles the case where two concurrent jobs for the same `mollie_id` both
-try to create a new record simultaneously.
+**Concurrent INSERT race:** `MolliePay::Syncable#save_new_mollie_record` (and
+`Chargeback.sync_for_payment`) scopes collision recovery strictly to the
+`new_record?` `INSERT` path, rescuing both `ActiveRecord::RecordNotUnique` and
+sole-error `:mollie_id` `:taken` `ActiveRecord::RecordInvalid`, then falling
+through once into the guarded existing-row update path so a losing writer's
+newer status is preserved rather than dropped. On `Subscription`, collisions on
+the partial unique index for a different `mollie_id` still raise
+`ActiveRecord::RecordNotUnique`. `Billable#create_mollie_payment` recovers the
+same way when a webhook inserts the payment first, attaching `checkout_url` via
+`COALESCE` without regressing status.
 
 **Concurrent customer creation:** two `mollie_customer!` calls for one owner can
 both find no customer and each create one at Mollie. The call whose insert loses
@@ -133,21 +147,31 @@ once when the transition is first observed, never overwritten.
 
 ### `record_from_mollie` pattern
 
-Every model that is synced from Mollie has a class method:
+Synced models include `MolliePay::Syncable`, define `ALLOWED_FROM`, and accept
+an optional `expected_version: UNTRACKED` on versioned models (`Payment`,
+`Subscription`, `SalesInvoice`):
 
 ```ruby
-def self.record_from_mollie(mollie_object)
+def self.record_from_mollie(mollie_object, expected_version: UNTRACKED)
   customer = Customer.includes(:owner).find_by!(...)
   record = find_or_initialize_by(mollie_id: mollie_object.id)
-  previous_status = record.status
-  record.update!(...)
-  record.notify_billable if record.status != previous_status
-  record
+  if record.new_record?
+    guard_mid_flight_deletion!(expected_version)
+    record, result = save_new_mollie_record(record)
+    return notify_new_record(record) if result == :inserted
+  end
+  # Existing-row path: validate!, sync_existing_record(...), notify only on :transitioned
 end
 ```
 
-The `previous_status` check ensures hooks fire only on actual state
-transitions. The `includes(:owner)` avoids N+1 queries when calling hooks.
+The database decides both whether a status transition is allowed and which
+concurrent writer won the hook (`rows == 1`). Direct `Billable` status/field
+writers (`mollie_cancel_payment`, `mollie_cancel_subscription`,
+`mollie_swap_subscription`, `mollie_mark_invoice_paid`, `mollie_revoke_mandate`)
+route through matching conditional model methods (`mark_canceled!`,
+`record_swap!`, `mark_paid!`, `mark_invalid!`) so racing webhooks see bumped
+`sync_version` values and terminal states. The `includes(:owner)` avoids N+1
+queries when calling hooks.
 
 `mollie_value_to_decimal` is defined on `ApplicationRecord` and shared by all
 models that convert Mollie amounts (parses Mollie's `value` string to BigDecimal).
