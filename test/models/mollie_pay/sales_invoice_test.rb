@@ -685,17 +685,22 @@ module MolliePay
       assert_equal BigDecimal("107.69"), existing.amount
     end
 
-    test "mark_paid! transitions an issued invoice once and ignores paid or payment-reversed invoices" do
+    test "mark_paid! transitions an issued invoice once, yields self on win, and returns self" do
       issued = mollie_pay_sales_invoices(:acme_issued)
       initial_version = issued.sync_version
+      yielded = []
 
-      assert issued.mark_paid!
+      returned = issued.mark_paid! { |invoice| yielded << invoice }
+      assert_same issued, returned
+      assert_equal [ issued ], yielded
       assert_equal "paid", issued.status
       assert_not_nil issued.paid_at
       assert_equal initial_version + 1, issued.sync_version
 
       original_paid_at = issued.paid_at
-      assert_not issued.mark_paid!
+      returned = issued.mark_paid! { |invoice| yielded << invoice }
+      assert_same issued, returned
+      assert_equal [ issued ], yielded
       assert_equal "paid", issued.status
       assert_equal original_paid_at, issued.paid_at
       assert_equal initial_version + 1, issued.sync_version
@@ -703,7 +708,9 @@ module MolliePay
       issued.update!(status: "payment-reversed")
       version_when_reversed = issued.sync_version
 
-      assert_not issued.mark_paid!
+      returned = issued.mark_paid! { |invoice| yielded << invoice }
+      assert_same issued, returned
+      assert_equal [ issued ], yielded
       assert_equal "payment-reversed", issued.status
       assert_equal original_paid_at, issued.paid_at
       assert_equal version_when_reversed, issued.sync_version
@@ -739,6 +746,33 @@ module MolliePay
       # Once issued_at is set, a version-mismatched sync converges without retrying.
       SalesInvoice.record_from_mollie(mollie_si, customer, expected_version: 1)
       assert_equal 2, invoice.reload.sync_version
+    end
+
+    test "record_from_mollie dispatches hook for won target_status even if a concurrent paid transition commits before reload" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_sales_invoices(:acme_draft)
+
+      existing.define_singleton_method(:reload) do |*args|
+        SalesInvoice.where(id: id).update_all(status: "paid", paid_at: Time.current)
+        super(*args)
+      end
+
+      issued_si = fake_mollie_si(
+        id: existing.mollie_id,
+        status: "issued",
+        invoice_number: "INV-2026-0099",
+        amount_value: "50.00",
+        amount_currency: "EUR",
+        issued_at: Time.current
+      )
+
+      SalesInvoice.stub(:find_or_initialize_by, existing) do
+        SalesInvoice.record_from_mollie(issued_si, customer)
+      end
+
+      assert_equal "paid", existing.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_sales_invoice_issued, existing ]
     end
 
     private

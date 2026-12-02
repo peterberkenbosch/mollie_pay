@@ -275,8 +275,9 @@ module MolliePay
         payment_details: { source: source }
       )
 
-      on_mollie_sales_invoice_paid(invoice) if invoice.mark_paid!
-      invoice
+      invoice.mark_paid! do
+        on_mollie_sales_invoice_paid(invoice)
+      end
     end
 
     def mollie_sales_invoice(id)
@@ -364,17 +365,8 @@ module MolliePay
       if result == :inserted
         saved_payment
       else
-        attach_checkout_url_to_existing_payment(saved_payment, mp.checkout_url)
+        saved_payment.attach_checkout_url!(mp.checkout_url)
       end
-    end
-
-    def attach_checkout_url_to_existing_payment(payment, checkout_url)
-      sql = Payment.build_sync_update_sql(
-        attributes:          {},
-        coalesce_attributes: { checkout_url: checkout_url }
-      )
-      Payment.where(id: payment.id).update_all(sql)
-      payment.reload
     end
 
     # Mollie stops a subscription itself after failed payments and sends no

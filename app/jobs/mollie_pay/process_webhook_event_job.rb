@@ -25,14 +25,12 @@ module MolliePay
       # classic webhooks, rather than read from the event.
       def sync_sales_invoice(mollie_id)
         with_stale_sync_retry do
-          invoice = SalesInvoice.includes(customer: :owner).find_by(mollie_id: mollie_id)
-
-          if invoice
-            expected_version = invoice.sync_version
-            SalesInvoice.record_from_mollie(MolliePay.sales_invoice(mollie_id), invoice.customer, expected_version: expected_version)
-          else
-            Rails.logger.info("[MolliePay] Discarding sales invoice event, local record not found: #{mollie_id}")
-          end
+          invoice = SalesInvoice.includes(customer: :owner).find_by!(mollie_id: mollie_id)
+          SalesInvoice.record_from_mollie(
+            MolliePay.sales_invoice(mollie_id),
+            invoice.customer,
+            expected_version: invoice.sync_version
+          )
         end
       rescue ActiveRecord::RecordNotFound
         Rails.logger.info("[MolliePay] Discarding sales invoice event, local record not found: #{mollie_id}")

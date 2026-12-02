@@ -34,32 +34,29 @@ module MolliePay
       customer = Customer.includes(:owner).find_by!(mollie_id: ms.customer_id)
       subscription = find_or_initialize_by(mollie_id: ms.id)
 
-      if subscription.new_record?
-        guard_mid_flight_deletion!(expected_version)
-
-        subscription.assign_attributes(
-          customer:    customer,
-          status:      ms.status,
+      subscription, outcome = sync_from_mollie(
+        subscription,
+        target_status:          ms.status,
+        attributes:             {
+          customer_id: customer.id,
           amount:      mollie_value_to_decimal(ms.amount),
           currency:    ms.amount.currency,
-          interval:    ms.interval,
-          canceled_at: ms.status == "canceled" ? Time.current : nil,
-          name:        ms.metadata&.dig("mollie_pay_name") || "default"
-        )
+          interval:    ms.interval
+        },
+        coalesce_attributes:    ms.status == "canceled" ? { canceled_at: Time.current } : {},
+        insert_attributes:      { name: ms.metadata&.dig("mollie_pay_name") || "default" },
+        association_attributes: { customer: customer },
+        expected_version:       expected_version
+      )
 
-        subscription, insert_result = save_new_mollie_record(subscription)
-        if insert_result == :inserted
-          subscription.notify_billable if subscription.status != "pending"
-          subscription
-        else
-          sync_existing_subscription(subscription, ms, customer, expected_version: expected_version)
-        end
-      else
-        sync_existing_subscription(subscription, ms, customer, expected_version: expected_version)
+      if (outcome == :inserted && ms.status != "pending") || outcome == :transitioned
+        subscription.notify_billable(status: ms.status)
       end
+
+      subscription
     end
 
-    def notify_billable
+    def notify_billable(status: self.status)
       billable = customer.owner
 
       hook = case status
@@ -88,7 +85,7 @@ module MolliePay
         from_status: ACTIVE_STATUSES,
         attributes:  { amount: amount, interval: interval }
       )
-      yield if updated && block_given?
+      yield self if updated && block_given?
       self
     end
 
@@ -102,30 +99,6 @@ module MolliePay
 
     def canceled?
       status == "canceled"
-    end
-
-    private_class_method def self.sync_existing_subscription(subscription, ms, customer, expected_version:)
-      attrs = {
-        customer_id: customer.id,
-        amount:      mollie_value_to_decimal(ms.amount),
-        currency:    ms.amount.currency,
-        interval:    ms.interval
-      }
-
-      subscription.assign_attributes(attrs.merge(customer: customer, status: ms.status))
-      subscription.validate!
-
-      coalesce_attributes = ms.status == "canceled" ? { canceled_at: Time.current } : {}
-      outcome = sync_existing_record(
-        subscription,
-        target_status:       ms.status,
-        attributes:          attrs,
-        coalesce_attributes: coalesce_attributes,
-        expected_version:    expected_version
-      )
-
-      subscription.notify_billable if outcome == :transitioned
-      subscription
     end
   end
 end

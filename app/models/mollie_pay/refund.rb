@@ -27,27 +27,23 @@ module MolliePay
       payment = Payment.includes(customer: :owner).find_by!(mollie_id: mr.payment_id)
       refund = find_or_initialize_by(mollie_id: mr.id)
 
-      if refund.new_record?
-        refund.assign_attributes(
-          payment:     payment,
-          status:      mr.status,
-          amount:      mollie_value_to_decimal(mr.amount),
-          currency:    mr.amount.currency,
-          refunded_at: mr.status == "refunded" ? Time.current : nil
-        )
+      refund, outcome = sync_from_mollie(
+        refund,
+        target_status:          mr.status,
+        attributes:             {
+          payment_id: payment.id,
+          amount:     mollie_value_to_decimal(mr.amount),
+          currency:   mr.amount.currency
+        },
+        coalesce_attributes:    mr.status == "refunded" ? { refunded_at: Time.current } : {},
+        association_attributes: { payment: payment }
+      )
 
-        refund, insert_result = save_new_mollie_record(refund)
-        if insert_result == :inserted
-          if refund.refunded?
-            NotifyBillableJob.perform_later(payment.customer.owner, :on_mollie_refund_processed, refund)
-          end
-          refund
-        else
-          sync_existing_refund(refund, mr, payment)
-        end
-      else
-        sync_existing_refund(refund, mr, payment)
+      if %i[ inserted transitioned ].include?(outcome) && mr.status == "refunded"
+        NotifyBillableJob.perform_later(payment.customer.owner, :on_mollie_refund_processed, refund)
       end
+
+      refund
     end
 
     def mollie_record
@@ -60,31 +56,6 @@ module MolliePay
 
     def mollie_amount
       MolliePay.mollie_amount(amount, currency: currency)
-    end
-
-    private_class_method def self.sync_existing_refund(refund, mr, payment)
-      attrs = {
-        payment_id: payment.id,
-        amount:     mollie_value_to_decimal(mr.amount),
-        currency:   mr.amount.currency
-      }
-
-      refund.assign_attributes(attrs.merge(payment: payment, status: mr.status))
-      refund.validate!
-
-      coalesce_attributes = mr.status == "refunded" ? { refunded_at: Time.current } : {}
-      outcome = sync_existing_record(
-        refund,
-        target_status:       mr.status,
-        attributes:          attrs,
-        coalesce_attributes: coalesce_attributes
-      )
-
-      if outcome == :transitioned && refund.refunded?
-        NotifyBillableJob.perform_later(payment.customer.owner, :on_mollie_refund_processed, refund)
-      end
-
-      refund
     end
   end
 end

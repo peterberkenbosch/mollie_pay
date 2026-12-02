@@ -290,5 +290,33 @@ module MolliePay
       assert_equal "valid", existing.reload.status
       assert_equal "directdebit", existing.method
     end
+
+    test "record_from_mollie_mandate and record_status honor won valid transition when concurrent revoke commits before reload" do
+      customer = mollie_pay_customers(:acme)
+
+      pending_for_sync = Mandate.create!(customer: customer, mollie_id: "mdt_race_sync", status: "pending", method: "directdebit")
+      pending_for_sync.define_singleton_method(:reload) do |*args|
+        Mandate.where(id: id).update_all(status: "invalid")
+        super(*args)
+      end
+
+      valid_mm = OpenStruct.new(id: "mdt_race_sync", status: "valid", method: "directdebit")
+      Mandate.stub(:find_or_initialize_by, pending_for_sync) do
+        Mandate.record_from_mollie_mandate(valid_mm, customer)
+      end
+
+      assert_equal "invalid", pending_for_sync.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_mandate_created, pending_for_sync ]
+
+      pending_for_status = Mandate.create!(customer: customer, mollie_id: "mdt_race_status", status: "pending", method: "directdebit")
+      pending_for_status.define_singleton_method(:reload) do |*args|
+        Mandate.where(id: id).update_all(status: "invalid")
+        super(*args)
+      end
+
+      assert pending_for_status.record_status("valid")
+      assert_equal "invalid", pending_for_status.status
+    end
   end
 end

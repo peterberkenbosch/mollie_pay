@@ -52,24 +52,36 @@ module MolliePay
     def self.record_from_mollie(mp, expected_version: UNTRACKED)
       customer = Customer.includes(:owner).find_by!(mollie_id: mp.customer_id)
       payment = find_or_initialize_by(mollie_id: mp.id)
+      previous_amount_charged_back = nil
 
-      if payment.new_record?
-        guard_mid_flight_deletion!(expected_version)
-        payment, insert_result = create_from_mollie(payment, mp, customer)
-
-        if insert_result == :inserted
-          payment.notify_billable(mp) if payment.status != "open"
-          Chargeback.sync_for_payment(payment) if payment.amount_charged_back != 0
-          payment
-        else
-          update_from_mollie(payment, mp, customer, expected_version)
-        end
-      else
-        update_from_mollie(payment, mp, customer, expected_version)
+      payment, outcome = sync_from_mollie(
+        payment,
+        target_status:          mp.status,
+        attributes:             mollie_attributes(mp, customer),
+        coalesce_attributes:    ->(record) { mollie_coalesce_attributes(mp, existing_subscription_id: record.subscription_id) },
+        insert_attributes:      -> { insert_redirect_id_attributes(mp) },
+        association_attributes: { customer: customer },
+        expected_version:       expected_version
+      ) do |existing|
+        previous_amount_charged_back = existing.amount_charged_back
       end
+
+      case outcome
+      when :inserted
+        payment.notify_billable(mp, status: mp.status) if mp.status != "open"
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != 0
+      when :transitioned
+        payment.notify_billable(mp, status: mp.status)
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+      when :updated
+        Mandate.refresh_pending_from_mollie_payment(payment, mp) if mp.status == "paid" && payment.first_payment?
+        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+      end
+
+      payment
     end
 
-    def notify_billable(mollie_payment = nil)
+    def notify_billable(mollie_payment = nil, status: self.status)
       billable = customer.owner
 
       hook = case status
@@ -100,6 +112,16 @@ module MolliePay
       self
     end
 
+    def attach_checkout_url!(checkout_url)
+      return self if checkout_url.blank?
+
+      conditional_sync_update!(
+        scope:               self.class.where(id: id, checkout_url: nil),
+        coalesce_attributes: { checkout_url: checkout_url }
+      )
+      self
+    end
+
     def mollie_record
       Mollie::Payment.get(mollie_id)
     end
@@ -123,55 +145,6 @@ module MolliePay
     # Mollie expects amount as { currency: "EUR", value: "10.00" }
     def mollie_amount
       MolliePay.mollie_amount(amount, currency: currency)
-    end
-
-    private_class_method def self.create_from_mollie(payment, mp, customer)
-      attrs = mollie_attributes(mp, customer).merge(customer: customer, status: mp.status)
-
-      # Reuse the UUIDv7 Billable#create_mollie_payment embedded in
-      # default_redirect_path when a fast webhook inserts the payment first,
-      # so checkout returns to the persisted payment's ID.
-      redirect_payment_id = MolliePay.configuration.payment_id_from_redirect_url(mp.try(:redirect_url))
-      attrs[:id] = redirect_payment_id if redirect_payment_id && !exists?(id: redirect_payment_id)
-
-      timestamp_column = TIMESTAMP_COLUMNS[mp.status]
-      attrs[timestamp_column] = Time.current if timestamp_column
-
-      if mp.subscription_id.present?
-        subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
-        attrs[:subscription_id] = subscription_id if subscription_id
-      end
-
-      payment.assign_attributes(attrs)
-      save_new_mollie_record(payment)
-    end
-
-    private_class_method def self.update_from_mollie(payment, mp, customer, expected_version)
-      previous_amount_charged_back = payment.amount_charged_back
-      existing_subscription_id = payment.subscription_id
-      attrs = mollie_attributes(mp, customer)
-
-      payment.assign_attributes(attrs.merge(customer: customer, status: mp.status))
-      payment.validate!
-
-      outcome = sync_existing_record(
-        payment,
-        target_status:       mp.status,
-        attributes:          attrs,
-        coalesce_attributes: mollie_coalesce_attributes(mp, existing_subscription_id: existing_subscription_id),
-        expected_version:    expected_version
-      )
-
-      case outcome
-      when :transitioned
-        payment.notify_billable(mp)
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
-      when :updated
-        Mandate.refresh_pending_from_mollie_payment(payment, mp) if payment.paid? && payment.first_payment?
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
-      end
-
-      payment
     end
 
     private_class_method def self.mollie_attributes(mp, customer)
@@ -202,6 +175,18 @@ module MolliePay
       end
 
       coalesce
+    end
+
+    # Reuse the UUIDv7 Billable#create_mollie_payment embedded in
+    # default_redirect_path when a fast webhook inserts the payment first,
+    # so checkout returns to the persisted payment's ID.
+    private_class_method def self.insert_redirect_id_attributes(mp)
+      redirect_payment_id = MolliePay.configuration.payment_id_from_redirect_url(mp.try(:redirect_url))
+      if redirect_payment_id && !exists?(id: redirect_payment_id)
+        { id: redirect_payment_id }
+      else
+        {}
+      end
     end
   end
 end

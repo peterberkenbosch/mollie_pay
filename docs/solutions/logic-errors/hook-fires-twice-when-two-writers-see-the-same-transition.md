@@ -50,13 +50,14 @@ The engine previously decided whether to fire an `on_mollie_*` hook by comparing
 - **Rescuing only `ActiveRecord::RecordNotUnique` on concurrent inserts:** Every synced model declares `validates :mollie_id, uniqueness: true`, so the losing writer usually fails Rails validation with `ActiveRecord::RecordInvalid` before SQL `INSERT` runs.
 - **Retrying inline inside ActiveJob without bypassing QueryCache:** Rails ActiveJob wraps job execution in ActiveRecord's query cache, so re-reading `pick(:sync_version)` on an inline retry replays the stale pre-conflict value unless wrapped in `MolliePay::ApplicationRecord.uncached`.
 - **Ignoring the matched-row result of conditional `Billable` mutators:** Calling `on_mollie_subscription_swapped` unconditionally after `Subscription#record_swap!` still fires the hook when `conditional_sync_update!` matched zero rows because the subscription left `ACTIVE_STATUSES` mid-request.
+- **Selecting hooks from post-reload `record.status` after a winning transition:** If a concurrent writer commits a subsequent transition (for example `active -> suspended` followed by `suspended -> canceled`) in the window between `update_all` and `record.reload`, dispatching hooks from `record.status` fires the later hook twice and drops the won transition's hook.
 
 ## Solution
 
 Combine database-arbitrated conditional SQL updates with an explicit integer `sync_version` compare-and-swap and uncached bounded re-fetch for models that have reversible cycles or mutable non-status columns:
 
 1. **Layer 1 — Allowed-transition conditional SQL (`MolliePay::Syncable`):**
-   `Payment`, `Subscription`, `Refund`, `SalesInvoice`, and `Mandate` include `MolliePay::Syncable` and declare transitive `ALLOWED_FROM` predecessor tables. Existing-row updates validate upfront (`assign_attributes` + `validate!`), cast bound values via `type_for_attribute`, omit `nil` preserve-existing columns from raw `SET`, preserve write-once timestamps with `COALESCE`, and rely on `update_all(...) == 1` to elect the single transition winner. `Mandate#record_status` delegates through `Mandate.sync_existing_record`, and `Chargeback.update_existing_chargeback` guards reversal via `where(id: chargeback.id, reversed_at: nil).update_all(...) == 1` without clearing persisted `reversed_at`.
+   `Payment`, `Subscription`, `Refund`, `SalesInvoice`, and `Mandate` include `MolliePay::Syncable`, declare transitive `ALLOWED_FROM` predecessor tables, and route `record_from_mollie` through `Syncable.sync_from_mollie`. Existing-row updates validate upfront (`assign_attributes` + `validate!`), cast bound values via `type_for_attribute`, omit `nil` preserve-existing columns from raw `SET`, preserve write-once timestamps with `COALESCE`, rely on `update_all(...) == 1` to elect the single transition winner, and select hooks from the won `target_status` rather than post-reload `record.status`. `Mandate#record_status` delegates through `Syncable#sync_record_update`, and `Chargeback.update_existing_chargeback` guards reversal via `where(id: chargeback.id, reversed_at: nil).update_all(...) == 1` without clearing persisted `reversed_at`.
 
 2. **Layer 2 — Explicit `sync_version` CAS with uncached re-fetch:**
    `db/migrate/20261202000001_add_sync_version_to_mollie_pay_tables.rb` adds `sync_version` (`integer, default: 0, null: false`) to `mollie_pay_payments`, `mollie_pay_subscriptions`, and `mollie_pay_sales_invoices`. `ProcessWebhookJob` and `ProcessWebhookEventJob` read `sync_version` before calling Mollie, pass `expected_version:`, and wrap syncs in `MolliePay::ApplicationJob#with_stale_sync_retry` (`MAX_SYNC_ATTEMPTS = 3` inside `MolliePay::ApplicationRecord.uncached`), with `retry_on MolliePay::StaleSyncError, wait: :polynomially_longer, attempts: 2` declared after `retry_on StandardError`. Strictly stale transitions and already-converged snapshots short-circuit without extra HTTP fetches.
@@ -65,7 +66,7 @@ Combine database-arbitrated conditional SQL updates with an explicit integer `sy
    Rescues both `ActiveRecord::RecordNotUnique` and sole-error `:mollie_id` `:taken` `ActiveRecord::RecordInvalid` strictly around `new_record?` `save!`, falling through once into the existing-row sync path while letting `Subscription` partial-unique-index violations on a different `mollie_id` raise.
 
 4. **Conditional `Billable` direct mutators with gated inline hooks:**
-   `Payment#mark_canceled!`, `Subscription#mark_canceled!`, `Subscription#record_swap!`, `Mandate#mark_invalid!`, and `SalesInvoice#mark_paid!` all go through `Syncable#conditional_sync_update!` (bumping `sync_version` on versioned tables). Both inline `Billable` hooks are gated on matching one row:
+   `Payment#mark_canceled!`, `Payment#attach_checkout_url!`, `Subscription#mark_canceled!`, `Subscription#record_swap!`, `Mandate#mark_invalid!`, and `SalesInvoice#mark_paid!` all go through `Syncable#conditional_sync_update!` (bumping `sync_version` on versioned tables) and return `self`. Both inline `Billable` hooks are gated on matching one row via block yield:
 
    ```ruby
    # app/models/mollie_pay/billable.rb
@@ -81,7 +82,7 @@ Combine database-arbitrated conditional SQL updates with an explicit integer `sy
    end
    ```
 
-   (`Billable#mollie_mark_invoice_paid` similarly guards `on_mollie_sales_invoice_paid(invoice)` with `if invoice.mark_paid!`.)
+   (`Billable#mollie_mark_invoice_paid` similarly passes a block to `invoice.mark_paid!` to invoke `on_mollie_sales_invoice_paid(invoice)` only when the conditional update matched.)
 
 ## Why This Works
 
@@ -92,7 +93,8 @@ Conditional `update_all` pushes both monotonicity (`status IN (...)`) and optimi
 - Before adding a synced model, webhook job, or `Billable` mutator whose state drives a hook, arbitrate transitions in SQL (`MolliePay::Syncable` + `ALLOWED_FROM`, or `WHERE <timestamp> IS NULL` for two-state models like `Chargeback`) rather than comparing in-memory status.
 - For any synced model with reversible cycles or mutable non-status columns, add an explicit `sync_version` integer column (never `lock_version` and never `updated_at` CAS) and wrap webhook re-fetches in `ApplicationJob#with_stale_sync_retry` (`ApplicationRecord.uncached`).
 - Never reach for `lock!` or open a DB transaction around a Mollie HTTP call; `lock!` is a no-op on SQLite and open transactions stall all SQLite writers.
-- Whenever a `Billable` method performs a conditional local update via `conditional_sync_update!` and invokes an inline host hook, gate the hook on the update matching one row (`yield if updated` or boolean return) and add a race test that mutates the row inside the Mollie API stub.
+- Whenever a `Billable` method performs a conditional local update via `conditional_sync_update!` and invokes an inline host hook, return `self`, yield `self` only when `conditional_sync_update!` matched one row, and add a race test that mutates the row inside the Mollie API stub.
+- Select webhook transition hooks from the `target_status` that won `update_all`, never from post-reload `record.status`.
 - On concurrent-insert paths for models with `validates :mollie_id, uniqueness: true`, use `ApplicationRecord.save_new_mollie_record` so both `RecordInvalid` (`:mollie_id` `:taken`) and `RecordNotUnique` recover into the existing-row sync path.
 
 ## Related Issues

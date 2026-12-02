@@ -330,6 +330,30 @@ module MolliePay
       assert_enqueued_with job: NotifyBillableJob, args: [ payment.customer.owner, :on_mollie_refund_processed, refund ]
     end
 
+    test "record_from_mollie does not enqueue refunded hook when processing transition reloads after concurrent refund" do
+      existing = mollie_pay_refunds(:acme_refund)
+
+      existing.define_singleton_method(:reload) do |*args|
+        Refund.where(id: id).update_all(status: "refunded", refunded_at: Time.current)
+        super(*args)
+      end
+
+      processing_mr = stub_mollie_refund(
+        id:              existing.mollie_id,
+        status:          "processing",
+        payment_id:      existing.payment.mollie_id,
+        amount_value:    "75.00",
+        amount_currency: "EUR"
+      )
+
+      Refund.stub(:find_or_initialize_by, existing) do
+        Refund.record_from_mollie(processing_mr)
+      end
+
+      assert_equal "refunded", existing.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
     private
 
       def stub_mollie_refund(id:, status:, payment_id:, amount_value:, amount_currency:)

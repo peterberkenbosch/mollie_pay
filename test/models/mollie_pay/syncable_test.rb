@@ -45,6 +45,13 @@ module MolliePay
       assert model.strictly_stale?("processing", "pending")
     end
 
+    test "Syncable keeps internal sync helpers private" do
+      assert_not Payment.respond_to?(:build_sync_update_sql)
+      assert_not Payment.respond_to?(:sync_existing_record)
+      assert_not Payment.respond_to?(:guard_mid_flight_deletion!)
+      assert Payment.respond_to?(:sync_from_mollie)
+    end
+
     test "build_sync_update_sql omits nil coalesce columns and includes version bump when enabled" do
       versioned_model = Class.new(ApplicationRecord) do
         self.table_name = "mollie_pay_payments"
@@ -52,7 +59,8 @@ module MolliePay
       end
 
       now = Time.current.change(usec: 123456)
-      sql_array = versioned_model.build_sync_update_sql(
+      sql_array = versioned_model.send(
+        :build_sync_update_sql,
         attributes: { status: "paid", amount: BigDecimal("10.00") },
         coalesce_attributes: { paid_at: now, failed_at: nil },
         increment_version: true,
@@ -75,7 +83,8 @@ module MolliePay
       end
 
       now = Time.current.change(usec: 0)
-      sql_array = unversioned_model.build_sync_update_sql(
+      sql_array = unversioned_model.send(
+        :build_sync_update_sql,
         attributes: { status: "refunded" },
         coalesce_attributes: { refunded_at: now },
         increment_version: false,
@@ -91,7 +100,8 @@ module MolliePay
         include Syncable
       end
 
-      sql_array = invoice_model.build_sync_update_sql(
+      sql_array = invoice_model.send(
+        :build_sync_update_sql,
         attributes: { due_at: "2026-03-31T12:00:00+00:00" },
         increment_version: false
       )

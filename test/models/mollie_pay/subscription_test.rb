@@ -643,6 +643,29 @@ module MolliePay
       assert_not active.changed?
     end
 
+    test "record_from_mollie dispatches hook for won target_status even if a concurrent cancel commits before reload" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_subscriptions(:acme_monthly)
+
+      existing.define_singleton_method(:reload) do |*args|
+        Subscription.where(id: id).update_all(status: "canceled", canceled_at: Time.current)
+        super(*args)
+      end
+
+      suspended_ms = stub_mollie_subscription(
+        id: existing.mollie_id, status: "suspended", customer_id: customer.mollie_id,
+        interval: "1 month", amount_value: "29.00", amount_currency: "EUR"
+      )
+
+      Subscription.stub(:find_or_initialize_by, existing) do
+        Subscription.record_from_mollie(suspended_ms)
+      end
+
+      assert_equal "canceled", existing.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_subscription_suspended, existing ]
+    end
+
     private
 
       def stub_mollie_subscription(id:, status:, customer_id:, interval:, amount_value:, amount_currency:, metadata: nil)

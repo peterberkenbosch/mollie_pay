@@ -53,12 +53,10 @@ module MolliePay
       if chargeback.new_record?
         chargeback.assign_attributes(attrs.merge(payment: payment, reversed_at: reversed_at))
         chargeback, insert_result = save_new_mollie_record(chargeback)
+      end
 
-        if insert_result == :inserted
-          [ :received, chargeback ]
-        else
-          update_existing_chargeback(chargeback, payment: payment, attrs: attrs, reversed_at: reversed_at)
-        end
+      if insert_result == :inserted
+        [ :received, chargeback ]
       else
         update_existing_chargeback(chargeback, payment: payment, attrs: attrs, reversed_at: reversed_at)
       end

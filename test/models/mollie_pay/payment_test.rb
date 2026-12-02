@@ -814,6 +814,54 @@ module MolliePay
       MolliePay.configuration.default_redirect_path = previous_redirect_path
     end
 
+    test "record_from_mollie dispatches hook for won target_status even if a concurrent transition commits before reload" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_oneoff)
+
+      existing.define_singleton_method(:reload) do |*args|
+        Payment.where(id: id).update_all(status: "paid", paid_at: Time.current)
+        super(*args)
+      end
+
+      authorized_mp = stub_mollie_payment(
+        id: existing.mollie_id, status: "authorized", customer_id: customer.mollie_id,
+        sequence_type: "oneoff", amount_value: "75.00", amount_currency: "EUR"
+      )
+
+      Payment.stub(:find_or_initialize_by, existing) do
+        Payment.record_from_mollie(authorized_mp)
+      end
+
+      assert_equal "paid", existing.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_payment_authorized, existing ]
+    end
+
+    test "attach_checkout_url! fills missing checkout_url once and is a no-op when blank or already set" do
+      payment = Payment.create!(
+        customer: mollie_pay_customers(:acme),
+        mollie_id: "tr_attach_checkout",
+        status: "paid",
+        paid_at: Time.current,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "oneoff"
+      )
+
+      assert_same payment, payment.attach_checkout_url!(nil)
+      assert_same payment, payment.attach_checkout_url!("")
+      assert_nil payment.checkout_url
+      assert_equal 0, payment.sync_version
+
+      assert_same payment, payment.attach_checkout_url!("https://mollie.com/checkout/first")
+      assert_equal "https://mollie.com/checkout/first", payment.checkout_url
+      assert_equal 1, payment.sync_version
+
+      assert_same payment, payment.attach_checkout_url!("https://mollie.com/checkout/second")
+      assert_equal "https://mollie.com/checkout/first", payment.checkout_url
+      assert_equal 1, payment.sync_version
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,

@@ -119,8 +119,11 @@ existing-row update path so a losing writer's newer status is preserved rather
 than dropped. On `Subscription`, collisions on the partial unique index for a
 different `mollie_id` still raise `ActiveRecord::RecordNotUnique`.
 `Billable#create_mollie_payment` recovers the same way when a webhook inserts
-the payment first, attaching `checkout_url` via `COALESCE` without regressing
-status.
+the payment first, delegating to `Payment#attach_checkout_url!` to attach
+`checkout_url` via `COALESCE` without regressing status. When `default_redirect_path`
+embeds `:id`, `Payment.record_from_mollie` reuses that unused UUIDv7 via
+`Configuration#payment_id_from_redirect_url` so checkout returns to the persisted
+payment ID.
 
 **Concurrent customer creation:** two `mollie_customer!` calls for one owner can
 both find no customer and each create one at Mollie. The call whose insert loses
@@ -155,23 +158,30 @@ an optional `expected_version: UNTRACKED` on versioned models (`Payment`,
 def self.record_from_mollie(mollie_object, expected_version: UNTRACKED)
   customer = Customer.includes(:owner).find_by!(...)
   record = find_or_initialize_by(mollie_id: mollie_object.id)
-  if record.new_record?
-    guard_mid_flight_deletion!(expected_version)
-    record, result = save_new_mollie_record(record)
-    return notify_new_record(record) if result == :inserted
-  end
-  # Existing-row path: validate!, sync_existing_record(...), notify only on :transitioned
+  record, outcome = sync_from_mollie(
+    record,
+    target_status:          mollie_object.status,
+    attributes:             ...,
+    coalesce_attributes:    ...,
+    association_attributes: { customer: customer },
+    expected_version:       expected_version
+  )
+  # Notify on :inserted / :transitioned using mollie_object.status (the won target_status)
 end
 ```
 
 The database decides both whether a status transition is allowed and which
-concurrent writer won the hook (`rows == 1`). Direct `Billable` status/field
-writers (`mollie_cancel_payment`, `mollie_cancel_subscription`,
-`mollie_swap_subscription`, `mollie_mark_invoice_paid`, `mollie_revoke_mandate`)
+concurrent writer won the hook (`rows == 1`), and hooks are selected from the
+won `target_status` rather than the post-reload `record.status` so a concurrent
+second transition before `reload` cannot dispatch the wrong hook. Direct
+`Billable` status/field writers (`mollie_cancel_payment`,
+`mollie_cancel_subscription`, `mollie_swap_subscription`,
+`mollie_mark_invoice_paid`, `mollie_revoke_mandate`, `create_mollie_payment`)
 route through matching conditional model methods (`mark_canceled!`,
-`record_swap!`, `mark_paid!`, `mark_invalid!`) so racing webhooks see bumped
-`sync_version` values and terminal states. The `includes(:owner)` avoids N+1
-queries when calling hooks.
+`record_swap!`, `mark_paid!`, `mark_invalid!`, `attach_checkout_url!`) that all
+return `self` (yielding `self` when a gated hook should fire) so racing webhooks
+see bumped `sync_version` values and terminal states. The `includes(:owner)`
+avoids N+1 queries when calling hooks.
 
 `mollie_value_to_decimal` is defined on `ApplicationRecord` and shared by all
 models that convert Mollie amounts (parses Mollie's `value` string to BigDecimal).

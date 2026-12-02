@@ -21,26 +21,22 @@ module MolliePay
     def self.record_from_mollie_mandate(mollie_mandate, customer)
       mandate = find_or_initialize_by(mollie_id: mollie_mandate.id)
 
-      if mandate.new_record?
-        mandate.assign_attributes(
-          customer:    customer,
-          status:      mollie_mandate.status,
-          method:      mollie_mandate.method,
-          mandated_at: mollie_mandate.status == "valid" ? Time.current : nil
-        )
+      mandate, outcome = sync_from_mollie(
+        mandate,
+        target_status:          mollie_mandate.status,
+        attributes:             {
+          customer_id: customer.id,
+          method:      mollie_mandate.method
+        },
+        coalesce_attributes:    mollie_mandate.status == "valid" ? { mandated_at: Time.current } : {},
+        association_attributes: { customer: customer }
+      )
 
-        mandate, insert_result = save_new_mollie_record(mandate)
-        if insert_result == :inserted
-          if mandate.valid_status?
-            NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
-          end
-          mandate
-        else
-          sync_existing_mandate(mandate, mollie_mandate, customer)
-        end
-      else
-        sync_existing_mandate(mandate, mollie_mandate, customer)
+      if %i[ inserted transitioned ].include?(outcome) && mollie_mandate.status == "valid"
+        NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
       end
+
+      mandate
     end
 
     def self.record_from_mollie_payment(payment, mollie_payment = nil)
@@ -77,14 +73,12 @@ module MolliePay
       validate!
 
       coalesce_attributes = mollie_status == "valid" ? { mandated_at: Time.current } : {}
-      outcome = self.class.sync_existing_record(
-        self,
+      outcome = sync_record_update(
         target_status:       mollie_status,
-        attributes:          {},
         coalesce_attributes: coalesce_attributes
       )
 
-      outcome == :transitioned && valid_status?
+      outcome == :transitioned && mollie_status == "valid"
     end
 
     def mark_invalid!
@@ -101,30 +95,6 @@ module MolliePay
 
     def pending?
       status == "pending"
-    end
-
-    private_class_method def self.sync_existing_mandate(mandate, mollie_mandate, customer)
-      attrs = {
-        customer_id: customer.id,
-        method:      mollie_mandate.method
-      }
-
-      mandate.assign_attributes(attrs.merge(customer: customer, status: mollie_mandate.status))
-      mandate.validate!
-
-      coalesce_attributes = mollie_mandate.status == "valid" ? { mandated_at: Time.current } : {}
-      outcome = sync_existing_record(
-        mandate,
-        target_status:       mollie_mandate.status,
-        attributes:          attrs,
-        coalesce_attributes: coalesce_attributes
-      )
-
-      if outcome == :transitioned && mandate.valid_status?
-        NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
-      end
-
-      mandate
     end
   end
 end
