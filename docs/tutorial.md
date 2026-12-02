@@ -515,7 +515,7 @@ end
 > | **Credit card** | Card mandate (supports zero-amount first payments) |
 > | **iDEAL** | SEPA Direct Debit mandate |
 > | **Bancontact** | SEPA Direct Debit mandate |
-> | **PayPal** | PayPal billing agreement |
+> | **PayPal** | PayPal billing agreement (supports zero-amount first payments) |
 >
 > One-off payments (`mollie_pay_once`) work with any enabled method. First
 > payments (`mollie_pay_first`) require a mandate-capable method — if none are
