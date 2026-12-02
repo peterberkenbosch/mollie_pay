@@ -25,7 +25,13 @@ module MolliePay
         tracked = !expected_version.equal?(UNTRACKED)
 
         if tracked && (expected_version.nil? || (sync_versioned? && record.sync_version_in_database != expected_version))
-          return resolve_sync_miss(record, target_status: target_status, attributes: attributes, tracked: true)
+          return resolve_sync_miss(
+            record,
+            target_status:       target_status,
+            attributes:          attributes,
+            coalesce_attributes: coalesce_attributes,
+            tracked:             true
+          )
         end
 
         base_scope = where(id: record.id)
@@ -39,7 +45,13 @@ module MolliePay
             apply_same_status_update(base_scope, record, target_status: target_status, attributes: attributes, coalesce_attributes: coalesce_attributes)
         end
 
-        outcome || resolve_sync_miss(record, target_status: target_status, attributes: attributes, tracked: tracked)
+        outcome || resolve_sync_miss(
+          record,
+          target_status:       target_status,
+          attributes:          attributes,
+          coalesce_attributes: coalesce_attributes,
+          tracked:             tracked
+        )
       end
 
       def build_sync_update_sql(attributes:, coalesce_attributes: {}, increment_version: sync_versioned?, now: Time.current)
@@ -97,12 +109,14 @@ module MolliePay
           end
         end
 
-        def resolve_sync_miss(record, target_status:, attributes:, tracked:)
+        def resolve_sync_miss(record, target_status:, attributes:, coalesce_attributes:, tracked:)
           record.reload
 
           if strictly_stale?(record.status, target_status)
             :stale
-          elsif record.status == target_status && attributes_match?(record, attributes)
+          elsif record.status == target_status &&
+                attributes_match?(record, attributes) &&
+                coalesce_attributes_settled?(record, coalesce_attributes)
             :converged
           elsif tracked
             raise MolliePay::StaleSyncError, "Concurrent update detected on #{name}##{record.id}"
@@ -114,6 +128,12 @@ module MolliePay
         def attributes_match?(record, attributes)
           attributes.all? do |column, expected|
             record.read_attribute(column) == cast_sync_value(column, expected)
+          end
+        end
+
+        def coalesce_attributes_settled?(record, coalesce_attributes)
+          coalesce_attributes.all? do |column, expected|
+            cast_sync_value(column, expected).nil? || !record.read_attribute(column).nil?
           end
         end
 

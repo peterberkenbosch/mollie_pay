@@ -740,11 +740,85 @@ module MolliePay
       assert_equal 0, paid_payment.sync_version
     end
 
+    test "record_from_mollie raises StaleSyncError instead of converging when a version-mismatched sync would fill subscription_id" do
+      customer = mollie_pay_customers(:acme)
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      payment = Payment.create!(
+        customer: customer,
+        mollie_id: "tr_recurring_late_sub",
+        status: "paid",
+        paid_at: Time.current,
+        amount: BigDecimal("29.00"),
+        currency: "EUR",
+        sequence_type: "recurring"
+      )
+      Payment.where(id: payment.id).update_all("sync_version = sync_version + 1")
+
+      mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "29.00",
+        amount_currency: "EUR",
+        subscription_id: subscription.mollie_id
+      )
+
+      assert_raises(MolliePay::StaleSyncError) do
+        Payment.record_from_mollie(mp, expected_version: 0)
+      end
+      assert_nil payment.reload.subscription_id
+
+      Payment.record_from_mollie(mp, expected_version: 1)
+      assert_equal subscription.id, payment.reload.subscription_id
+      assert_equal 2, payment.sync_version
+
+      # Once subscription_id and paid_at are populated, a version-mismatched duplicate converges.
+      Payment.record_from_mollie(mp, expected_version: 1)
+      assert_equal 2, payment.reload.sync_version
+    end
+
+    test "record_from_mollie reuses payment id from default_redirect_path when unused and ignores taken ids" do
+      customer = mollie_pay_customers(:acme)
+      existing = mollie_pay_payments(:acme_first)
+      previous_redirect_path = MolliePay.configuration.default_redirect_path
+      MolliePay.configuration.default_redirect_path = "/payments/:id"
+
+      expected_id = SecureRandom.uuid_v7
+      mp = stub_mollie_payment(
+        id: "tr_redirect_id_reuse",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "oneoff",
+        amount_value: "15.00",
+        amount_currency: "EUR",
+        redirect_url: "https://example.com/payments/#{expected_id}"
+      )
+
+      created = Payment.record_from_mollie(mp)
+      assert_equal expected_id, created.id
+
+      taken_mp = stub_mollie_payment(
+        id: "tr_redirect_id_taken",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "oneoff",
+        amount_value: "15.00",
+        amount_currency: "EUR",
+        redirect_url: "https://example.com/payments/#{existing.id}"
+      )
+
+      separate = Payment.record_from_mollie(taken_mp)
+      assert_not_equal existing.id, separate.id
+    ensure
+      MolliePay.configuration.default_redirect_path = previous_redirect_path
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,
                             mandate_id: nil, subscription_id: nil, amount_refunded: nil, amount_remaining: nil,
-                            amount_captured: nil, amount_charged_back: nil)
+                            amount_captured: nil, amount_charged_back: nil, redirect_url: nil)
       amount = OpenStruct.new(value: amount_value, currency: amount_currency)
       OpenStruct.new(
         id:                  id,
@@ -757,7 +831,8 @@ module MolliePay
         amount_refunded:     amount_refunded,
         amount_remaining:    amount_remaining,
         amount_captured:     amount_captured,
-        amount_charged_back: amount_charged_back
+        amount_charged_back: amount_charged_back,
+        redirect_url:        redirect_url
       )
     end
   end

@@ -128,6 +128,12 @@ module MolliePay
     private_class_method def self.create_from_mollie(payment, mp, customer)
       attrs = mollie_attributes(mp, customer).merge(customer: customer, status: mp.status)
 
+      # Reuse the UUIDv7 Billable#create_mollie_payment embedded in
+      # default_redirect_path when a fast webhook inserts the payment first,
+      # so checkout returns to the persisted payment's ID.
+      redirect_payment_id = MolliePay.configuration.payment_id_from_redirect_url(mp.try(:redirect_url))
+      attrs[:id] = redirect_payment_id if redirect_payment_id && !exists?(id: redirect_payment_id)
+
       timestamp_column = TIMESTAMP_COLUMNS[mp.status]
       attrs[timestamp_column] = Time.current if timestamp_column
 

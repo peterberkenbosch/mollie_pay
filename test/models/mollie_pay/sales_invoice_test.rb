@@ -709,6 +709,38 @@ module MolliePay
       assert_equal version_when_reversed, issued.sync_version
     end
 
+    test "record_from_mollie raises StaleSyncError instead of converging when a version-mismatched sync would fill issued_at" do
+      customer = mollie_pay_customers(:acme)
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      invoice.update_columns(issued_at: nil, sync_version: 1)
+
+      issued_at = Time.zone.parse("2026-03-16 09:30:00")
+      mollie_si = fake_mollie_si(
+        id: invoice.mollie_id,
+        status: "issued",
+        invoice_number: invoice.invoice_number,
+        recipient_identifier: invoice.recipient_identifier,
+        memo: invoice.memo,
+        amount_value: "107.69",
+        amount_currency: "EUR",
+        issued_at: issued_at,
+        due_at: invoice.due_at
+      )
+
+      assert_raises(MolliePay::StaleSyncError) do
+        SalesInvoice.record_from_mollie(mollie_si, customer, expected_version: 0)
+      end
+      assert_nil invoice.reload.issued_at
+
+      SalesInvoice.record_from_mollie(mollie_si, customer, expected_version: 1)
+      assert_equal issued_at, invoice.reload.issued_at
+      assert_equal 2, invoice.sync_version
+
+      # Once issued_at is set, a version-mismatched sync converges without retrying.
+      SalesInvoice.record_from_mollie(mollie_si, customer, expected_version: 1)
+      assert_equal 2, invoice.reload.sync_version
+    end
+
     private
 
     def fake_mollie_si(id:, status:, invoice_number: nil, recipient_identifier: nil,

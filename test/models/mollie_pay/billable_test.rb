@@ -290,6 +290,50 @@ module MolliePay
       assert_equal 1, payment.sync_version
     end
 
+    test "mollie_pay_once keeps default_redirect_path id when an ultra-fast webhook inserts the payment first" do
+      customer = mollie_pay_customers(:acme)
+      previous_redirect_path = MolliePay.configuration.default_redirect_path
+      MolliePay.configuration.default_redirect_path = "/payments/:id"
+
+      received_redirect_url = nil
+      response = fake_mollie_payment(id: "tr_ultrafast_redirect", status: "open", checkout_url: "https://mollie.com/checkout/fast-redirect")
+
+      fake_create = ->(**args) do
+        received_redirect_url = args[:redirectUrl]
+        webhook_mp = OpenStruct.new(
+          id:                  "tr_ultrafast_redirect",
+          status:              "paid",
+          customer_id:         customer.mollie_id,
+          sequence_type:       "oneoff",
+          amount:              OpenStruct.new(value: "10.00", currency: "EUR"),
+          redirect_url:        received_redirect_url,
+          mandate_id:          nil,
+          subscription_id:     nil,
+          amount_refunded:     nil,
+          amount_remaining:    nil,
+          amount_captured:     nil,
+          amount_charged_back: nil
+        )
+        Payment.record_from_mollie(webhook_mp)
+        response
+      end
+
+      payment = Mollie::Payment.stub(:create, fake_create) do
+        @org.mollie_pay_once(amount: BigDecimal("10.00"), description: "Fast redirect")
+      end
+
+      assert_equal "https://example.com/payments/#{payment.id}", received_redirect_url
+      assert_equal payment, Payment.find(payment.id)
+      assert_equal "tr_ultrafast_redirect", payment.mollie_id
+      assert_equal "paid", payment.status
+      assert_equal "https://mollie.com/checkout/fast-redirect", payment.checkout_url
+      assert_equal 1, payment.sync_version
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ @org, :on_mollie_payment_paid, payment ]
+    ensure
+      MolliePay.configuration.default_redirect_path = previous_redirect_path
+    end
+
     test "mollie_pay_once rejects an invalid amount before calling Mollie" do
       never_called = ->(**) { flunk "Mollie::Payment.create should not be called" }
 
