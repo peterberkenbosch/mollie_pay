@@ -102,6 +102,133 @@ module MolliePay
       assert_no_enqueued_jobs
     end
 
+    # === Out-of-order and concurrent sales invoice interleavings ===
+
+    test "stale issued response saved after paid re-fetches, keeps paid, fires paid hook once, and holds no transaction" do
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      outer_transactions = SalesInvoice.connection.open_transactions
+      transactions_during_get = nil
+      get_calls = 0
+
+      stub_get = ->(id) do
+        get_calls += 1
+        transactions_during_get = SalesInvoice.connection.open_transactions
+        if get_calls == 1
+          # Job B fetches and saves "paid" before Job A saves its older "issued" snapshot.
+          paid = fake_mollie_sales_invoice_response(id: id, status: "paid")
+          SalesInvoice.record_from_mollie(paid, invoice.customer, expected_version: invoice.sync_version)
+          fake_mollie_sales_invoice_response(id: id, status: "issued")
+        else
+          fake_mollie_sales_invoice_response(id: id, status: "paid")
+        end
+      end
+
+      ActiveRecord::Base.cache do
+        Mollie::SalesInvoice.stub(:get, stub_get) do
+          ProcessWebhookEventJob.perform_now(event("sales-invoice.issued", invoice.mollie_id))
+        end
+      end
+
+      assert_equal 2, get_calls
+      assert_equal outer_transactions, transactions_during_get
+      invoice.reload
+      assert_equal "paid", invoice.status
+      assert_not_nil invoice.paid_at
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ invoice.customer.owner, :on_mollie_sales_invoice_paid, invoice ]
+    end
+
+    test "stale draft response saved after paid short-circuits with zero re-fetches" do
+      invoice = mollie_pay_sales_invoices(:acme_draft)
+      get_calls = 0
+
+      stub_get = ->(id) do
+        get_calls += 1
+        paid = fake_mollie_sales_invoice_response(id: id, status: "paid")
+        SalesInvoice.record_from_mollie(paid, invoice.customer, expected_version: invoice.sync_version)
+        fake_mollie_sales_invoice_response(id: id, status: "draft")
+      end
+
+      Mollie::SalesInvoice.stub(:get, stub_get) do
+        ProcessWebhookEventJob.perform_now(event("sales-invoice.created", invoice.mollie_id))
+      end
+
+      assert_equal 1, get_calls
+      assert_equal "paid", invoice.reload.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+    end
+
+    test "stale paid response saved after payment-reversed re-fetches and does not re-fire paid hook" do
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      invoice.update!(status: "paid", paid_at: 1.hour.ago)
+      get_calls = 0
+
+      stub_get = ->(id) do
+        get_calls += 1
+        if get_calls == 1
+          reversed = fake_mollie_sales_invoice_response(id: id, status: "payment-reversed")
+          SalesInvoice.record_from_mollie(reversed, invoice.customer, expected_version: invoice.sync_version)
+          fake_mollie_sales_invoice_response(id: id, status: "paid")
+        else
+          fake_mollie_sales_invoice_response(id: id, status: "payment-reversed")
+        end
+      end
+
+      Mollie::SalesInvoice.stub(:get, stub_get) do
+        ProcessWebhookEventJob.perform_now(event("sales-invoice.paid", invoice.mollie_id))
+      end
+
+      assert_equal 2, get_calls
+      assert_equal "payment-reversed", invoice.reload.status
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
+    test "three consecutive StaleSyncErrors re-enqueue ProcessWebhookEventJob and cap at 2 job attempts" do
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      get_calls = 0
+
+      stub_get = ->(id) do
+        get_calls += 1
+        SalesInvoice.where(id: invoice.id).update_all("sync_version = sync_version + 1")
+        fake_mollie_sales_invoice_response(id: id, status: "paid")
+      end
+
+      Mollie::SalesInvoice.stub(:get, stub_get) do
+        perform_enqueued_jobs(only: ProcessWebhookEventJob) do
+          assert_raises(MolliePay::StaleSyncError) do
+            ProcessWebhookEventJob.perform_later(event("sales-invoice.paid", invoice.mollie_id))
+          end
+        end
+      end
+
+      assert_equal 6, get_calls
+      assert_equal "issued", invoice.reload.status
+    end
+
+    test "mid-flight deletion of sales invoice during HTTP GET discards without resurrecting" do
+      invoice = mollie_pay_sales_invoices(:acme_issued)
+      mollie_id = invoice.mollie_id
+      get_calls = 0
+
+      stub_get = ->(id) do
+        get_calls += 1
+        SalesInvoice.where(id: invoice.id).delete_all
+        fake_mollie_sales_invoice_response(id: id, status: "paid")
+      end
+
+      ActiveRecord::Base.cache do
+        Mollie::SalesInvoice.stub(:get, stub_get) do
+          assert_nothing_raised do
+            ProcessWebhookEventJob.perform_now(event("sales-invoice.paid", mollie_id))
+          end
+        end
+      end
+
+      assert_equal 1, get_calls
+      assert_not SalesInvoice.exists?(mollie_id: mollie_id)
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
     private
 
       def event(type, entity_id)

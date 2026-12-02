@@ -95,8 +95,7 @@ module MolliePay
         mandate.mollie_id,
         customer_id: mollie_customer.mollie_id
       )
-      mandate.update!(status: "invalid")
-      mandate
+      mandate.mark_invalid!
     end
 
     # === Subscriptions ===
@@ -137,8 +136,7 @@ module MolliePay
       raise MolliePay::SubscriptionNotFound, "No active subscription" unless subscription
 
       cancel_subscription_on_mollie(subscription)
-      subscription.update!(status: "canceled", canceled_at: Time.current)
-      subscription
+      subscription.mark_canceled!
     end
 
     def mollie_swap_subscription(name: "default", amount: nil, interval: nil)
@@ -159,7 +157,7 @@ module MolliePay
         **params
       )
 
-      subscription.update!(
+      subscription.record_swap!(
         amount:   amount || subscription.amount,
         interval: interval || subscription.interval
       )
@@ -193,8 +191,7 @@ module MolliePay
       raise MolliePay::PaymentNotCancelable, "Payment #{payment.mollie_id} is not cancelable" unless mollie_payment.cancelable?
 
       Mollie::Payment.delete(payment.mollie_id)
-      payment.update!(status: "canceled", canceled_at: Time.current) unless payment.canceled_at
-      payment
+      payment.mark_canceled!
     end
 
     # Capture an authorized payment (manual-capture methods such as Billink).
@@ -278,8 +275,7 @@ module MolliePay
         payment_details: { source: source }
       )
 
-      invoice.update!(status: "paid", paid_at: Time.current)
-      on_mollie_sales_invoice_paid(invoice)
+      on_mollie_sales_invoice_paid(invoice) if invoice.mark_paid!
       invoice
     end
 
@@ -354,6 +350,10 @@ module MolliePay
         idempotency_key: SecureRandom.uuid
       )
 
+      persist_created_mollie_payment(payment, mp)
+    end
+
+    def persist_created_mollie_payment(payment, mp)
       payment.update!(
         mollie_id:    mp.id,
         status:       mp.status,
@@ -361,6 +361,27 @@ module MolliePay
       )
 
       payment
+    rescue ActiveRecord::RecordNotUnique
+      attach_checkout_url_to_existing_payment(mp) || raise
+    rescue ActiveRecord::RecordInvalid => error
+      if error.record.errors.attribute_names == [ :mollie_id ] && error.record.errors.of_kind?(:mollie_id, :taken)
+        attach_checkout_url_to_existing_payment(mp) || raise
+      else
+        raise
+      end
+    end
+
+    def attach_checkout_url_to_existing_payment(mp)
+      existing = Payment.find_by(mollie_id: mp.id)
+      return unless existing
+
+      sql = Payment.build_sync_update_sql(
+        attributes:          {},
+        coalesce_attributes: { checkout_url: mp.checkout_url },
+        increment_version:   true
+      )
+      Payment.where(id: existing.id).update_all(sql)
+      existing.reload
     end
 
     # Mollie stops a subscription itself after failed payments and sends no
