@@ -12,19 +12,19 @@ module MolliePay
       "overdue", "payment-reversed", STATUS_CANCELED, "expired", "failed"
     ].freeze
 
-    ISSUED_HOOK_FROM = %w[ draft issuing ].freeze
+    ISSUED_HOOK_FROM = [ STATUS_DRAFT, "issuing" ].freeze
 
     ALLOWED_FROM = {
       STATUS_DRAFT       => [].freeze,
-      "issuing"          => %w[ draft ].freeze,
-      STATUS_ISSUED      => %w[ draft issuing pending-payment overdue paid payment-reversed ].freeze,
-      "pending-payment"  => %w[ draft issuing issued overdue paid payment-reversed ].freeze,
-      "overdue"          => %w[ draft issuing issued pending-payment paid payment-reversed ].freeze,
-      STATUS_PAID        => %w[ draft issuing issued pending-payment overdue payment-reversed ].freeze,
-      "payment-reversed" => %w[ draft issuing issued pending-payment overdue paid ].freeze,
-      STATUS_CANCELED    => %w[ draft issuing issued pending-payment overdue paid payment-reversed ].freeze,
-      "expired"          => %w[ draft issuing issued pending-payment overdue paid payment-reversed ].freeze,
-      "failed"           => %w[ draft issuing ].freeze
+      "issuing"          => [ STATUS_DRAFT ].freeze,
+      STATUS_ISSUED      => [ STATUS_DRAFT, "issuing", "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "pending-payment"  => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "overdue"          => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", STATUS_PAID, "payment-reversed" ].freeze,
+      STATUS_PAID        => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", "payment-reversed" ].freeze,
+      "payment-reversed" => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID ].freeze,
+      STATUS_CANCELED    => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "expired"          => [ STATUS_DRAFT, "issuing", STATUS_ISSUED, "pending-payment", "overdue", STATUS_PAID, "payment-reversed" ].freeze,
+      "failed"           => [ STATUS_DRAFT, "issuing" ].freeze
     }.freeze
 
     belongs_to :customer
@@ -94,15 +94,12 @@ module MolliePay
 
     def mark_paid!
       now = Time.current
-      sql = self.class.build_sync_update_sql(
+      conditional_sync_update!(
+        from_status:         STATUS_ISSUED,
         attributes:          { status: STATUS_PAID },
         coalesce_attributes: { paid_at: now },
-        increment_version:   true,
         now:                 now
       )
-      rows = self.class.where(id: id, status: STATUS_ISSUED).update_all(sql)
-      reload
-      rows == 1
     end
 
     def draft?
@@ -169,7 +166,7 @@ module MolliePay
       end
     end
 
-    private_class_method def self.notify_billable(invoice, customer = invoice.customer)
+    private_class_method def self.notify_billable(invoice, customer)
       billable = customer.owner
 
       if invoice.issued?

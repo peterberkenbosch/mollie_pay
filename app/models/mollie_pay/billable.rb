@@ -354,34 +354,27 @@ module MolliePay
     end
 
     def persist_created_mollie_payment(payment, mp)
-      payment.update!(
+      payment.assign_attributes(
         mollie_id:    mp.id,
         status:       mp.status,
         checkout_url: mp.checkout_url
       )
 
-      payment
-    rescue ActiveRecord::RecordNotUnique
-      attach_checkout_url_to_existing_payment(mp) || raise
-    rescue ActiveRecord::RecordInvalid => error
-      if error.record.errors.attribute_names == [ :mollie_id ] && error.record.errors.of_kind?(:mollie_id, :taken)
-        attach_checkout_url_to_existing_payment(mp) || raise
+      saved_payment, result = Payment.save_new_mollie_record(payment)
+      if result == :inserted
+        saved_payment
       else
-        raise
+        attach_checkout_url_to_existing_payment(saved_payment, mp.checkout_url)
       end
     end
 
-    def attach_checkout_url_to_existing_payment(mp)
-      existing = Payment.find_by(mollie_id: mp.id)
-      return unless existing
-
+    def attach_checkout_url_to_existing_payment(payment, checkout_url)
       sql = Payment.build_sync_update_sql(
         attributes:          {},
-        coalesce_attributes: { checkout_url: mp.checkout_url },
-        increment_version:   true
+        coalesce_attributes: { checkout_url: checkout_url }
       )
-      Payment.where(id: existing.id).update_all(sql)
-      existing.reload
+      Payment.where(id: payment.id).update_all(sql)
+      payment.reload
     end
 
     # Mollie stops a subscription itself after failed payments and sends no

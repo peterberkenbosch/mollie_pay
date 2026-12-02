@@ -52,7 +52,7 @@ module MolliePay
 
       if chargeback.new_record?
         chargeback.assign_attributes(attrs.merge(payment: payment, reversed_at: reversed_at))
-        chargeback, insert_result = save_new_chargeback(chargeback)
+        chargeback, insert_result = save_new_mollie_record(chargeback)
 
         if insert_result == :inserted
           [ :received, chargeback ]
@@ -62,34 +62,6 @@ module MolliePay
       else
         update_existing_chargeback(chargeback, payment: payment, attrs: attrs, reversed_at: reversed_at)
       end
-    end
-
-    private_class_method def self.save_new_chargeback(chargeback)
-      chargeback.save!
-      [ chargeback, :inserted ]
-    rescue ActiveRecord::RecordNotUnique
-      existing = find_by(mollie_id: chargeback.mollie_id)
-      if existing
-        [ existing, :conflict ]
-      else
-        raise
-      end
-    rescue ActiveRecord::RecordInvalid => error
-      if mollie_id_taken_error?(error)
-        existing = find_by(mollie_id: chargeback.mollie_id)
-        if existing
-          [ existing, :conflict ]
-        else
-          raise
-        end
-      else
-        raise
-      end
-    end
-
-    private_class_method def self.mollie_id_taken_error?(error)
-      errors = error.record.errors
-      errors.attribute_names == [ :mollie_id ] && errors.of_kind?(:mollie_id, :taken)
     end
 
     private_class_method def self.update_existing_chargeback(chargeback, payment:, attrs:, reversed_at:)
@@ -103,16 +75,10 @@ module MolliePay
 
       update_attrs = attrs.merge(updated_at: Time.current)
 
-      if reversed_at.present?
-        rows = where(id: chargeback.id, reversed_at: nil).update_all(update_attrs.merge(reversed_at: reversed_at))
-        if rows == 1
-          chargeback.reload
-          [ :reversed, chargeback ]
-        else
-          where(id: chargeback.id).update_all(update_attrs)
-          chargeback.reload
-          nil
-        end
+      if reversed_at.present? && chargeback.reversed_at_in_database.nil? &&
+          where(id: chargeback.id, reversed_at: nil).update_all(update_attrs.merge(reversed_at: reversed_at)) == 1
+        chargeback.reload
+        [ :reversed, chargeback ]
       else
         where(id: chargeback.id).update_all(update_attrs)
         chargeback.reload

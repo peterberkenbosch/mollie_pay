@@ -88,9 +88,11 @@ module MolliePay
     end
 
     def mark_invalid!
-      sql = self.class.build_sync_update_sql(attributes: { status: "invalid" })
-      self.class.where(id: id, status: ALLOWED_FROM.fetch("invalid")).update_all(sql)
-      reload
+      conditional_sync_update!(
+        from_status: ALLOWED_FROM.fetch("invalid"),
+        attributes:  { status: "invalid" }
+      )
+      self
     end
 
     def valid_status?

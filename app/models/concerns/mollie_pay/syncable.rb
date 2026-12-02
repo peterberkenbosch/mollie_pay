@@ -21,65 +21,25 @@ module MolliePay
         end
       end
 
-      def save_new_mollie_record(record)
-        record.save!
-        [ record, :inserted ]
-      rescue ActiveRecord::RecordNotUnique
-        existing = find_by(mollie_id: record.mollie_id)
-        if existing
-          [ existing, :conflict ]
-        else
-          raise
-        end
-      rescue ActiveRecord::RecordInvalid => error
-        if mollie_id_taken_error?(error)
-          existing = find_by(mollie_id: record.mollie_id)
-          if existing
-            [ existing, :conflict ]
-          else
-            raise
-          end
-        else
-          raise
-        end
-      end
-
-      def sync_existing_record(record, target_status:, attributes:, coalesce_attributes: {}, expected_version: UNTRACKED, transition_groups: nil, compare_attributes: nil)
+      def sync_existing_record(record, target_status:, attributes:, coalesce_attributes: {}, expected_version: UNTRACKED, transition_groups: nil)
         tracked = !expected_version.equal?(UNTRACKED)
-        comparable = compare_attributes || attributes
 
-        if tracked && expected_version.nil?
-          return resolve_sync_miss(record, target_status: target_status, compare_attributes: comparable, tracked: true)
+        if tracked && (expected_version.nil? || (sync_versioned? && record.sync_version_in_database != expected_version))
+          return resolve_sync_miss(record, target_status: target_status, attributes: attributes, tracked: true)
         end
 
         base_scope = where(id: record.id)
         base_scope = base_scope.where(sync_version: expected_version) if tracked
 
-        groups = transition_groups || [ { from: self::ALLOWED_FROM.fetch(target_status), outcome: :transitioned } ]
-
-        groups.each do |group|
-          next if group[:from].empty?
-
-          sql = build_sync_update_sql(
-            attributes: attributes.merge(status: target_status),
-            coalesce_attributes: coalesce_attributes
-          )
-          if base_scope.where(status: group[:from]).update_all(sql) == 1
-            record.reload
-            return group[:outcome]
-          end
+        outcome = if record.status_in_database == target_status
+          apply_same_status_update(base_scope, record, target_status: target_status, attributes: attributes, coalesce_attributes: coalesce_attributes) ||
+            apply_transition_update(base_scope, record, target_status: target_status, attributes: attributes, coalesce_attributes: coalesce_attributes, transition_groups: transition_groups)
+        else
+          apply_transition_update(base_scope, record, target_status: target_status, attributes: attributes, coalesce_attributes: coalesce_attributes, transition_groups: transition_groups) ||
+            apply_same_status_update(base_scope, record, target_status: target_status, attributes: attributes, coalesce_attributes: coalesce_attributes)
         end
 
-        same_status_sql = build_sync_update_sql(
-          attributes: attributes,
-          coalesce_attributes: coalesce_attributes
-        )
-        if base_scope.where(status: target_status).update_all(same_status_sql) == 1
-          record.reload
-          return :updated
-        end
-
-        resolve_sync_miss(record, target_status: target_status, compare_attributes: comparable, tracked: tracked)
+        outcome || resolve_sync_miss(record, target_status: target_status, attributes: attributes, tracked: tracked)
       end
 
       def build_sync_update_sql(attributes:, coalesce_attributes: {}, increment_version: sync_versioned?, now: Time.current)
@@ -109,17 +69,40 @@ module MolliePay
 
       private
 
-        def mollie_id_taken_error?(error)
-          errors = error.record.errors
-          errors.attribute_names == [ :mollie_id ] && errors.of_kind?(:mollie_id, :taken)
+        def apply_transition_update(base_scope, record, target_status:, attributes:, coalesce_attributes:, transition_groups:)
+          groups = (transition_groups || [ { from: self::ALLOWED_FROM.fetch(target_status), outcome: :transitioned } ]).reject { |group| group[:from].empty? }
+          return nil if groups.empty?
+
+          sql = build_sync_update_sql(
+            attributes:          attributes.merge(status: target_status),
+            coalesce_attributes: coalesce_attributes
+          )
+
+          matched = groups.find { |group| base_scope.where(status: group[:from]).update_all(sql) == 1 }
+          if matched
+            record.reload
+            matched[:outcome]
+          end
         end
 
-        def resolve_sync_miss(record, target_status:, compare_attributes:, tracked:)
+        def apply_same_status_update(base_scope, record, target_status:, attributes:, coalesce_attributes:)
+          sql = build_sync_update_sql(
+            attributes:          attributes,
+            coalesce_attributes: coalesce_attributes
+          )
+
+          if base_scope.where(status: target_status).update_all(sql) == 1
+            record.reload
+            :updated
+          end
+        end
+
+        def resolve_sync_miss(record, target_status:, attributes:, tracked:)
           record.reload
 
           if strictly_stale?(record.status, target_status)
             :stale
-          elsif record.status == target_status && attributes_match?(record, compare_attributes)
+          elsif record.status == target_status && attributes_match?(record, attributes)
             :converged
           elsif tracked
             raise MolliePay::StaleSyncError, "Concurrent update detected on #{name}##{record.id}"
@@ -128,8 +111,8 @@ module MolliePay
           end
         end
 
-        def attributes_match?(record, compare_attributes)
-          compare_attributes.all? do |column, expected|
+        def attributes_match?(record, attributes)
+          attributes.all? do |column, expected|
             record.read_attribute(column) == cast_sync_value(column, expected)
           end
         end
@@ -138,5 +121,18 @@ module MolliePay
           type_for_attribute(column.to_s).cast(value)
         end
     end
+
+    private
+
+      def conditional_sync_update!(from_status:, attributes:, coalesce_attributes: {}, now: Time.current)
+        sql = self.class.build_sync_update_sql(
+          attributes:          attributes,
+          coalesce_attributes: coalesce_attributes,
+          now:                 now
+        )
+        rows = self.class.where(id: id, status: from_status).update_all(sql)
+        reload
+        rows == 1
+      end
   end
 end

@@ -111,16 +111,16 @@ snapshots and strictly stale statuses short-circuit without re-fetching. Each
 hook runs in its own `NotifyBillableJob`, enqueued after the database write, so
 hooks remain at-least-once and must be idempotent.
 
-**Concurrent INSERT race:** `MolliePay::Syncable#save_new_mollie_record` (and
-`Chargeback.sync_for_payment`) scopes collision recovery strictly to the
-`new_record?` `INSERT` path, rescuing both `ActiveRecord::RecordNotUnique` and
-sole-error `:mollie_id` `:taken` `ActiveRecord::RecordInvalid`, then falling
-through once into the guarded existing-row update path so a losing writer's
-newer status is preserved rather than dropped. On `Subscription`, collisions on
-the partial unique index for a different `mollie_id` still raise
-`ActiveRecord::RecordNotUnique`. `Billable#create_mollie_payment` recovers the
-same way when a webhook inserts the payment first, attaching `checkout_url` via
-`COALESCE` without regressing status.
+**Concurrent INSERT race:** `MolliePay::ApplicationRecord.save_new_mollie_record`
+scopes collision recovery strictly to the `new_record?` `INSERT` path, rescuing
+both `ActiveRecord::RecordNotUnique` and sole-error `:mollie_id` `:taken`
+`ActiveRecord::RecordInvalid`, then falling through once into the guarded
+existing-row update path so a losing writer's newer status is preserved rather
+than dropped. On `Subscription`, collisions on the partial unique index for a
+different `mollie_id` still raise `ActiveRecord::RecordNotUnique`.
+`Billable#create_mollie_payment` recovers the same way when a webhook inserts
+the payment first, attaching `checkout_url` via `COALESCE` without regressing
+status.
 
 **Concurrent customer creation:** two `mollie_customer!` calls for one owner can
 both find no customer and each create one at Mollie. The call whose insert loses

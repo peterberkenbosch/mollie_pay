@@ -92,13 +92,12 @@ module MolliePay
     end
 
     def mark_canceled!
-      sql = self.class.build_sync_update_sql(
+      conditional_sync_update!(
+        from_status:         ALLOWED_FROM.fetch("canceled"),
         attributes:          { status: "canceled" },
-        coalesce_attributes: { canceled_at: Time.current },
-        increment_version:   true
+        coalesce_attributes: { canceled_at: Time.current }
       )
-      self.class.where(id: id, status: ALLOWED_FROM.fetch("canceled")).update_all(sql)
-      reload
+      self
     end
 
     def mollie_record
@@ -133,8 +132,8 @@ module MolliePay
       attrs[timestamp_column] = Time.current if timestamp_column
 
       if mp.subscription_id.present?
-        subscription = Subscription.find_by(mollie_id: mp.subscription_id)
-        attrs[:subscription] = subscription if subscription
+        subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
+        attrs[:subscription_id] = subscription_id if subscription_id
       end
 
       payment.assign_attributes(attrs)
@@ -192,8 +191,8 @@ module MolliePay
       coalesce[timestamp_column] = Time.current if timestamp_column
 
       if mp.subscription_id.present? && existing_subscription_id.nil?
-        subscription = Subscription.find_by(mollie_id: mp.subscription_id)
-        coalesce[:subscription_id] = subscription.id if subscription
+        subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
+        coalesce[:subscription_id] = subscription_id if subscription_id
       end
 
       coalesce

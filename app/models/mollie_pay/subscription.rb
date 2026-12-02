@@ -72,25 +72,23 @@ module MolliePay
     end
 
     def mark_canceled!
-      sql = self.class.build_sync_update_sql(
+      conditional_sync_update!(
+        from_status:         ALLOWED_FROM.fetch("canceled"),
         attributes:          { status: "canceled" },
-        coalesce_attributes: { canceled_at: Time.current },
-        increment_version:   true
+        coalesce_attributes: { canceled_at: Time.current }
       )
-      self.class.where(id: id, status: ALLOWED_FROM.fetch("canceled")).update_all(sql)
-      reload
+      self
     end
 
     def record_swap!(amount:, interval:)
       assign_attributes(amount: amount, interval: interval)
       validate!
 
-      sql = self.class.build_sync_update_sql(
-        attributes:        { amount: amount, interval: interval },
-        increment_version: true
+      conditional_sync_update!(
+        from_status: ACTIVE_STATUSES,
+        attributes:  { amount: amount, interval: interval }
       )
-      self.class.where(id: id, status: ACTIVE_STATUSES).update_all(sql)
-      reload
+      self
     end
 
     def mollie_record
