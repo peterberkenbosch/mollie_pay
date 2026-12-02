@@ -8,4 +8,5 @@ module MolliePay
   class InvalidSignature     < Error; end
   class InvoiceNotUpdatable  < Error; end
   class InvalidAmount        < Error; end
+  class StaleSyncError       < Error; end
 end
