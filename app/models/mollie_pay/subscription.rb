@@ -93,6 +93,7 @@ module MolliePay
     end
 
     def sync_with_mollie(expected_version: Syncable::UNTRACKED)
+      version = resolve_sync_version(expected_version)
       ms = fetch_mollie_subscription
 
       if ms.nil?
@@ -101,9 +102,8 @@ module MolliePay
       else
         ensure_persisted_for_sync!
         sync_payments_from_mollie(ms)
-        ensure_persisted_for_sync! if expected_version.equal?(Syncable::UNTRACKED)
 
-        self.class.record_from_mollie(ms, expected_version: expected_version)
+        self.class.record_from_mollie(ms, expected_version: version)
         reload
       end
     end
@@ -122,6 +122,17 @@ module MolliePay
 
     private
 
+      def resolve_sync_version(expected_version)
+        return expected_version unless expected_version.equal?(Syncable::UNTRACKED)
+
+        version = self.class.uncached { self.class.where(id: id).pick(:sync_version) }
+        if version.nil?
+          raise ActiveRecord::RecordNotFound, "MolliePay::Subscription##{id} was deleted during sync"
+        else
+          version
+        end
+      end
+
       def fetch_mollie_subscription
         mollie_record
       rescue Mollie::ResourceNotFoundError
@@ -139,6 +150,8 @@ module MolliePay
         page = ms.payments(limit: PAYMENT_PAGE_LIMIT)
 
         while page
+          ensure_persisted_for_sync!
+
           page.each do |mp|
             record_subscription_payment(mp, local_payments[mp.id])
           end
@@ -162,7 +175,9 @@ module MolliePay
           begin
             attempts += 1
             expected_version = Payment.where(mollie_id: payment_mollie_id).pick(:sync_version)
-            Payment.record_from_mollie(Mollie::Payment.get(payment_mollie_id), expected_version: expected_version)
+            mp = Mollie::Payment.get(payment_mollie_id)
+            ensure_persisted_for_sync!
+            Payment.record_from_mollie(mp, expected_version: expected_version)
           rescue MolliePay::StaleSyncError
             if attempts < MAX_PAYMENT_SYNC_ATTEMPTS
               retry

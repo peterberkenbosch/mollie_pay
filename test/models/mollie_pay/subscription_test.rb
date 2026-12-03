@@ -1112,7 +1112,32 @@ module MolliePay
       assert_equal 1, subscription.sync_version
     end
 
-    test "sync_with_mollie raises RecordNotFound on mid-flight deletion before payment sync or resurrection" do
+    test "sync_with_mollie defaults to tracked sync_version so direct calls do not overwrite a concurrent swap" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer = subscription.customer
+      sub_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{subscription.mollie_id}"
+
+      stub_request(:get, sub_url).to_return do
+        Subscription.find(subscription.id).record_swap!(amount: BigDecimal("49.00"), interval: "1 year")
+        {
+          status: 200,
+          body: mollie_fixture("subscription", id: subscription.mollie_id, customer_id: customer.mollie_id, status: "active", amount_value: "25.00", interval: "1 month"),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+      stub_mollie_subscription_payments_request(subscription, payments: [])
+
+      assert_raises(MolliePay::StaleSyncError) do
+        subscription.sync_with_mollie
+      end
+
+      subscription.reload
+      assert_equal BigDecimal("49.00"), subscription.amount
+      assert_equal "1 year", subscription.interval
+      assert_equal 1, subscription.sync_version
+    end
+
+    test "sync_with_mollie raises RecordNotFound on mid-flight deletion before payment sync, across pages, and during payment re-fetch" do
       subscription = mollie_pay_subscriptions(:acme_monthly)
       customer = subscription.customer
       sub_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{subscription.mollie_id}"
@@ -1138,12 +1163,23 @@ module MolliePay
 
       addon = mollie_pay_subscriptions(:acme_addon)
       addon_payments_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{addon.mollie_id}/payments?limit=250"
+      page1_missed = JSON.parse(
+        mollie_fixture(
+          "payment",
+          id: "tr_deleted_during_page1",
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "recurring",
+          subscription_id: addon.mollie_id,
+          amount_value: "15.00"
+        )
+      )
       stub_mollie_subscription_get_request(addon, status: "active")
       stub_request(:get, addon_payments_url).to_return do
         Subscription.find(addon.id).destroy!
         {
           status: 200,
-          body: { count: 0, _embedded: { payments: [] }, _links: { next: nil } }.to_json,
+          body: { count: 1, _embedded: { payments: [ page1_missed ] }, _links: { next: nil } }.to_json,
           headers: { "Content-Type" => "application/hal+json" }
         }
       end
@@ -1155,6 +1191,120 @@ module MolliePay
       end
 
       assert_not Subscription.exists?(id: addon.id)
+      assert_not Payment.exists?(mollie_id: "tr_deleted_during_page1")
+
+      paginated = Subscription.create!(
+        customer: customer,
+        mollie_id: "sub_deleted_on_page2",
+        status: "active",
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        interval: "1 month",
+        name: "page2_delete"
+      )
+      next_href = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{paginated.mollie_id}/payments?from=tr_deleted_during_page2&limit=250"
+      page2_missed = JSON.parse(
+        mollie_fixture(
+          "payment",
+          id: "tr_deleted_during_page2",
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "recurring",
+          subscription_id: paginated.mollie_id,
+          amount_value: "25.00"
+        )
+      )
+      stub_mollie_subscription_get_request(paginated, status: "active")
+      stub_mollie_subscription_payments_request(paginated, payments: [], next_href: next_href)
+      stub_request(:get, next_href).to_return do
+        Subscription.find(paginated.id).destroy!
+        {
+          status: 200,
+          body: { count: 1, _embedded: { payments: [ page2_missed ] }, _links: { next: nil } }.to_json,
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        assert_raises(ActiveRecord::RecordNotFound) do
+          paginated.sync_with_mollie
+        end
+      end
+
+      assert_not Subscription.exists?(id: paginated.id)
+      assert_not Payment.exists?(mollie_id: "tr_deleted_during_page2")
+
+      refetched_sub = Subscription.create!(
+        customer: customer,
+        mollie_id: "sub_deleted_on_refetch",
+        status: "active",
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        interval: "1 month",
+        name: "refetch_delete"
+      )
+      mollie_time = Time.utc(2026, 3, 15, 12, 0, 0)
+      raced_payment = Payment.create!(
+        customer: customer,
+        subscription: refetched_sub,
+        mollie_id: "tr_deleted_during_refetch",
+        status: "paid",
+        paid_at: mollie_time,
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring",
+        amount_refunded: BigDecimal("0.00")
+      )
+      intermediate_payload = JSON.parse(
+        mollie_fixture(
+          "payment",
+          id: raced_payment.mollie_id,
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "recurring",
+          subscription_id: refetched_sub.mollie_id,
+          amount_value: "25.00",
+          amount_refunded: { value: "5.00", currency: "EUR" }
+        )
+      )
+      refetched_payments_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{refetched_sub.mollie_id}/payments?limit=250"
+      stub_mollie_subscription_get_request(refetched_sub, status: "active")
+      stub_request(:get, refetched_payments_url).to_return do
+        Payment.where(id: raced_payment.id).update_all(amount_refunded: BigDecimal("10.00"), sync_version: 1)
+        {
+          status: 200,
+          body: { count: 1, _embedded: { payments: [ intermediate_payload ] }, _links: { next: nil } }.to_json,
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{raced_payment.mollie_id}").to_return do
+        Subscription.find(refetched_sub.id).destroy!
+        {
+          status: 200,
+          body: mollie_fixture(
+            "payment",
+            id: raced_payment.mollie_id,
+            status: "paid",
+            customer_id: customer.mollie_id,
+            sequence_type: "recurring",
+            subscription_id: refetched_sub.mollie_id,
+            amount_value: "25.00",
+            amount_refunded: { value: "25.00", currency: "EUR" }
+          ),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        assert_raises(ActiveRecord::RecordNotFound) do
+          refetched_sub.sync_with_mollie
+        end
+      end
+
+      assert_not Subscription.exists?(id: refetched_sub.id)
+      assert_equal BigDecimal("10.00"), raced_payment.reload.amount_refunded
+      assert_equal 1, raced_payment.sync_version
     end
 
     test "sync_with_mollie holds no database transaction across Mollie HTTP calls" do
