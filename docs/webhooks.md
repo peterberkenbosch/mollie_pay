@@ -119,6 +119,7 @@ Webhook jobs are enqueued on the `:default` queue. Processing includes:
 - **Hooks:** each `on_mollie_*` hook runs in `NotifyBillableJob` on the `:default` queue, with its own retries (polynomial backoff, up to 5 attempts)
 - **Pending mandates:** when a first payment is paid while its mandate is still `pending`, `RefreshPendingMandateJob` re-fetches the mandate with polynomial backoff, for up to 10 attempts over roughly four hours, until Mollie reports it `valid` or `invalid`
 - **Customer cleanup:** when two calls create an owner's customer at the same time, the call that saves second enqueues `DeleteMollieCustomerJob` to delete the extra customer it created at Mollie, retrying with polynomial backoff (up to 5 attempts) and discarding Mollie 404s
+- **Scheduled subscription sync:** Mollie sends no webhooks for subscription status changes (`canceled`, `suspended`, `completed`). Schedule `SyncSubscriptionsJob` to walk `pending` and `active` subscriptions and fan out one `SyncSubscriptionJob` per subscription on the sweep job's queue. Each `SyncSubscriptionJob` retries transient errors with polynomial backoff (up to 5 attempts), retries `StaleSyncError` (up to 2 job attempts after 3 uncached inline attempts), discards `ActiveJob::DeserializationError`, reconciles missed subscription payments before updating subscription status, and marks the subscription `canceled` locally (firing `on_mollie_subscription_canceled`) when Mollie answers `404` for the subscription itself
 
 ## Next-Gen Webhooks (beta)
 
@@ -206,11 +207,13 @@ Both endpoints are active simultaneously:
 
 | Endpoint | Payload | Verification | Events |
 |----------|---------|-------------|--------|
-| `POST /mollie_pay/webhooks` | Resource ID only | API key (implicit) | Payment, subscription, refund status changes |
+| `POST /mollie_pay/webhooks` | Resource ID only | API key (implicit) | Payment and refund status changes (plus any `sub_` ID if sent) |
 | `POST /mollie_pay/webhook_events` | Full event JSON | HMAC signature | Sales invoices (other event types are logged and ignored) |
 
-Classic webhooks are **not** deprecated. The engine syncs payments,
-subscriptions and refunds only from classic webhooks.
+Classic webhooks are **not** deprecated. The engine syncs payments and refunds
+from classic webhooks; subscription status changes (which Mollie does not send
+webhooks for) and any missed recurring payments are synced by scheduling
+`MolliePay::SyncSubscriptionsJob`.
 
 ## Rate limiting
 

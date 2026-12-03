@@ -103,13 +103,27 @@ write-once timestamps) after upfront `validate!`, so the database atomically
 arbitrates both stale status rejection and which writer enqueues
 `NotifyBillableJob` without holding a database lock across Mollie API calls. For
 versioned models with cycles or mutable fields (`Payment`, `Subscription`,
-`SalesInvoice`), `ProcessWebhookJob` and `ProcessWebhookEventJob` read
-`sync_version` before calling Mollie, pass `expected_version:`, and retry
-uncached up to 3 total attempts on `MolliePay::StaleSyncError` (with ActiveJob
-`retry_on MolliePay::StaleSyncError` capped at 2 attempts). Already-converged
-snapshots and strictly stale statuses short-circuit without re-fetching. Each
-hook runs in its own `NotifyBillableJob`, enqueued after the database write, so
-hooks remain at-least-once and must be idempotent.
+`SalesInvoice`), `ProcessWebhookJob`, `ProcessWebhookEventJob`, and
+`SyncSubscriptionJob` read `sync_version` before calling Mollie, pass
+`expected_version:`, and retry uncached up to 3 total attempts on
+`MolliePay::StaleSyncError` (with ActiveJob `retry_on MolliePay::StaleSyncError`
+capped at 2 attempts). Already-converged snapshots and strictly stale statuses
+short-circuit without re-fetching. Each hook runs in its own
+`NotifyBillableJob`, enqueued after the database write, so hooks remain
+at-least-once and must be idempotent.
+
+**Scheduled subscription sync:** Mollie sends no webhook for subscription status
+changes (`canceled`, `suspended`, `completed`). Hosts schedule
+`SyncSubscriptionsJob`, which walks `Subscription::ACTIVE_STATUSES` (`pending`,
+`active`) via `find_each` and enqueues `SyncSubscriptionJob.set(queue: queue_name).perform_later(subscription)`.
+`SyncSubscriptionJob` reloads the subscription uncached inside `with_stale_sync_retry`
+and calls `Subscription#sync_with_mollie(expected_version:)`. `sync_with_mollie`
+rescues `Mollie::ResourceNotFoundError` strictly around `mollie_record` (marking
+canceled via block-yielding `mark_canceled! { notify_billable(status: "canceled") }`),
+guards mid-flight deletion, reconciles paginated `ms.payments(limit: 250)`
+before calling `Subscription.record_from_mollie` (skipping converged payments via
+`Payment.synced_with_mollie?` and recovering single-payment `StaleSyncError` via
+uncached `Mollie::Payment.get`), and reloads `self`.
 
 **Concurrent INSERT race:** `MolliePay::ApplicationRecord.save_new_mollie_record`
 scopes collision recovery strictly to the `new_record?` `INSERT` path, rescuing

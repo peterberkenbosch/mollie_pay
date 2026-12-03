@@ -310,6 +310,32 @@ def on_mollie_subscription_swapped(subscription, previous_amount:, previous_inte
 end
 ```
 
+## Syncing subscriptions
+
+Mollie sends no webhook when it cancels, suspends, or completes a subscription
+on its own. Schedule `MolliePay::SyncSubscriptionsJob` in your app's recurring
+job runner (Solid Queue `config/recurring.yml`, cron, Sidekiq-Cron, GoodJob):
+
+```ruby
+# Scheduled sweep — enqueues one SyncSubscriptionJob per pending/active subscription
+# on the sweep job's queue_name (default :default)
+MolliePay::SyncSubscriptionsJob.perform_later
+
+# Single subscription (also works for a suspended subscription on demand)
+MolliePay::SyncSubscriptionJob.perform_later(subscription)
+
+# Synchronous single-subscription sync (reloads and returns the subscription)
+subscription.sync_with_mollie
+```
+
+Each sync fetches `GET /v2/customers/:customer_id/subscriptions/:id`, reconciles
+all pages of that subscription's payments (`GET .../payments?limit=250`,
+skipping unchanged local payments), and records the subscription status through
+`Subscription.record_from_mollie` so `on_mollie_subscription_*` and payment
+hooks fire. A `404 Not Found` on the subscription fetch itself marks the
+subscription `canceled` locally and enqueues `on_mollie_subscription_canceled`
+once via `NotifyBillableJob`.
+
 ## Errors
 
 | Error | Raised when |
