@@ -19,7 +19,7 @@ module MolliePay
     scope :valid_status, -> { where(status: "valid") }
     scope :pending,      -> { where(status: "pending") }
 
-    def self.record_from_mollie_mandate(mollie_mandate, customer)
+    def self.record_from_mollie_mandate(mollie_mandate, customer, payment: nil)
       mandate = find_or_initialize_by(mollie_id: mollie_mandate.id)
 
       mandate, outcome = sync_from_mollie(
@@ -33,6 +33,14 @@ module MolliePay
         association_attributes: { customer: customer }
       )
 
+      if payment
+        begin
+          payment.attach_mandate!(mandate)
+        rescue ActiveRecord::RecordNotFound
+          nil
+        end
+      end
+
       if %i[ inserted transitioned ].include?(outcome) && mollie_mandate.status == "valid"
         NotifyBillableJob.perform_later(customer.owner, :on_mollie_mandate_created, mandate)
       end
@@ -42,11 +50,12 @@ module MolliePay
 
     def self.record_from_mollie_payment(payment, mollie_payment = nil)
       mollie_payment ||= payment.mollie_record
-      return unless mollie_payment.mandate_id
+      mollie_mandate_id = mollie_payment.try(:mandate_id)
+      return if mollie_mandate_id.blank?
 
       customer = payment.customer
-      mollie_mandate = Mollie::Customer::Mandate.get(mollie_payment.mandate_id, customer_id: customer.mollie_id)
-      mandate = record_from_mollie_mandate(mollie_mandate, customer)
+      mollie_mandate = Mollie::Customer::Mandate.get(mollie_mandate_id, customer_id: customer.mollie_id)
+      mandate = record_from_mollie_mandate(mollie_mandate, customer, payment: payment)
       RefreshPendingMandateJob.perform_later(mandate) if mandate.pending?
       mandate
     end
@@ -55,7 +64,10 @@ module MolliePay
     # first payment was paid is re-fetched by RefreshPendingMandateJob, and on
     # later webhooks for that payment when Mollie sends any.
     def self.refresh_pending_from_mollie_payment(payment, mollie_payment)
-      if pending.exists?(customer: payment.customer, mollie_id: mollie_payment.mandate_id)
+      mollie_mandate_id = mollie_payment.try(:mandate_id)
+      return if mollie_mandate_id.blank?
+
+      if pending.exists?(customer: payment.customer, mollie_id: mollie_mandate_id)
         record_from_mollie_payment(payment, mollie_payment)
       end
     end

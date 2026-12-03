@@ -322,6 +322,113 @@ module MolliePay
       assert_enqueued_jobs 1, only: RefreshPendingMandateJob
     end
 
+    test "paid first payment webhook exposes payment.mandate and mandate.payments inside hooks" do
+      payment = create_paybybank_first_payment("tr_hook_mandate_valid")
+      customer = payment.customer
+      observed = []
+
+      Organization.define_method(:on_mollie_mandate_created) do |mandate|
+        observed << [ :mandate_created, mandate.mollie_id, mandate.payments.pluck(:id) ]
+      end
+      Organization.define_method(:on_mollie_first_payment_paid) do |paid_payment|
+        observed << [ :first_payment_paid, paid_payment.mollie_id, paid_payment.mandate&.mollie_id ]
+      end
+
+      webmock_mollie_payment_get(payment.mollie_id, **paybybank_payment(payment, status: "paid", mandate_id: "mdt_hook_valid")) do
+        stub_request(:get, "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/mandates/mdt_hook_valid")
+          .to_return(status: 200, body: directdebit_mandate_json("mdt_hook_valid", customer, status: "valid"), headers: { "Content-Type" => "application/hal+json" })
+
+        perform_enqueued_jobs(only: NotifyBillableJob) { ProcessWebhookJob.perform_now(payment.mollie_id) }
+      end
+
+      assert_equal [
+        [ :mandate_created, "mdt_hook_valid", [ payment.id ] ],
+        [ :first_payment_paid, "tr_hook_mandate_valid", "mdt_hook_valid" ]
+      ], observed
+    ensure
+      restore_billable_hooks
+    end
+
+    test "pending mandate first payment webhook links payment before first_payment_paid and keeps link through refresh" do
+      payment = create_paybybank_first_payment("tr_hook_mandate_pending")
+      customer = payment.customer
+      mandate_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/mandates/mdt_hook_pending"
+      observed = []
+
+      Organization.define_method(:on_mollie_first_payment_paid) do |paid_payment|
+        observed << [ :first_payment_paid, paid_payment.mandate&.mollie_id, paid_payment.mandate&.status ]
+      end
+      Organization.define_method(:on_mollie_mandate_created) do |mandate|
+        observed << [ :mandate_created, mandate.mollie_id, mandate.status, mandate.payments.pluck(:id) ]
+      end
+
+      webmock_mollie_payment_get(payment.mollie_id, **paybybank_payment(payment, method: "ideal", status: "paid", mandate_id: "mdt_hook_pending")) do
+        stub_request(:get, mandate_url)
+          .to_return(status: 200, body: directdebit_mandate_json("mdt_hook_pending", customer, status: "pending"), headers: { "Content-Type" => "application/hal+json" })
+
+        perform_enqueued_jobs(only: NotifyBillableJob) { ProcessWebhookJob.perform_now(payment.mollie_id) }
+      end
+
+      assert_equal [ [ :first_payment_paid, "mdt_hook_pending", "pending" ] ], observed
+
+      stub_request(:get, mandate_url)
+        .to_return(status: 200, body: directdebit_mandate_json("mdt_hook_pending", customer, status: "valid"), headers: { "Content-Type" => "application/hal+json" })
+      perform_enqueued_jobs
+      perform_enqueued_jobs(only: NotifyBillableJob)
+
+      assert_equal [
+        [ :first_payment_paid, "mdt_hook_pending", "pending" ],
+        [ :mandate_created, "mdt_hook_pending", "valid", [ payment.id ] ]
+      ], observed
+    ensure
+      WebMock.reset!
+      restore_billable_hooks
+    end
+
+    test "fast paid first-payment webhook racing with mollie_pay_first preserves both checkout_url and mandate_id" do
+      org = organizations(:acme)
+      customer = org.mollie_customer
+      checkout_url = "https://www.mollie.com/checkout/fast-first"
+
+      Mollie::Payment.stub(:create, lambda { |**params|
+        webmock_mollie_payment_get("tr_fast_first_race",
+          sequence_type: "first", status: "paid", customer_id: customer.mollie_id,
+          mandate_id: "mdt_fast_first_race", redirect_url: params[:redirectUrl]) do
+          stub_request(:get, "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/mandates/mdt_fast_first_race")
+            .to_return(status: 200, body: directdebit_mandate_json("mdt_fast_first_race", customer, status: "valid"), headers: { "Content-Type" => "application/hal+json" })
+
+          ProcessWebhookJob.perform_now("tr_fast_first_race")
+        end
+
+        fake_mollie_payment(id: "tr_fast_first_race", status: "open", checkout_url: checkout_url)
+      }) do
+        payment = org.mollie_pay_first(
+          amount: BigDecimal("10.00"),
+          description: "Fast first payment",
+          redirect_url: "https://example.com/return"
+        )
+
+        mandate = Mandate.find_by!(mollie_id: "mdt_fast_first_race")
+        assert_equal "paid", payment.reload.status
+        assert_equal checkout_url, payment.checkout_url
+        assert_equal mandate, payment.mandate
+      end
+    end
+
+    test "webhook retry heals payment.mandate_id via coalesce when mandate already exists without replaying hooks" do
+      payment = create_paybybank_first_payment("tr_heal_mandate_retry")
+      customer = payment.customer
+      mandate = Mandate.create!(customer: customer, mollie_id: "mdt_already_saved", status: "valid", method: "directdebit")
+      payment.update!(status: "paid", paid_at: Time.current, mandate_id: nil)
+
+      webmock_mollie_payment_get(payment.mollie_id, **paybybank_payment(payment, status: "paid", mandate_id: mandate.mollie_id)) do
+        ProcessWebhookJob.perform_now(payment.mollie_id)
+      end
+
+      assert_equal mandate, payment.reload.mandate
+      assert_no_enqueued_jobs only: NotifyBillableJob
+    end
+
     # === Out-of-order and concurrent webhook interleavings ===
 
     test "stale open payment response saved after paid makes no re-fetch and keeps paid outside a transaction" do

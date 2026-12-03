@@ -227,11 +227,11 @@ module MolliePay
     end
 
     # Build a fake Mollie payment response (OpenStruct).
-    def fake_mollie_payment(id: nil, status: "open", checkout_url: nil, created_at: nil)
+    def fake_mollie_payment(id: nil, status: "open", checkout_url: nil, created_at: nil, mandate_id: nil)
       id           ||= "tr_test#{SecureRandom.hex(4)}"
       checkout_url ||= "https://www.mollie.com/payscreen/select-method/#{id}"
 
-      OpenStruct.new(id: id, status: status, checkout_url: checkout_url, created_at: created_at)
+      OpenStruct.new(id: id, status: status, checkout_url: checkout_url, created_at: created_at, mandate_id: mandate_id)
     end
 
     # Build a fake Mollie customer response (OpenStruct).

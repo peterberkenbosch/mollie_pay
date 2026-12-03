@@ -61,7 +61,14 @@ module MolliePay
         payment,
         target_status:          mp.status,
         attributes:             mollie_attributes(mp, customer),
-        coalesce_attributes:    ->(record) { mollie_coalesce_attributes(mp, existing_subscription_id: record.subscription_id) },
+        coalesce_attributes:    ->(record) {
+          mollie_coalesce_attributes(
+            mp,
+            customer:                 customer,
+            existing_subscription_id: record.subscription_id,
+            existing_mandate_id:      record.mandate_id
+          )
+        },
         insert_attributes:      -> { insert_redirect_id_attributes(mp) },
         association_attributes: { customer: customer },
         expected_version:       expected_version
@@ -125,6 +132,18 @@ module MolliePay
       self
     end
 
+    def attach_mandate!(mandate)
+      return self if mandate.nil?
+      raise MolliePay::Error, "Mandate must be persisted" unless mandate.persisted?
+      raise MolliePay::Error, "Mandate does not belong to this customer" unless mandate.customer_id == customer_id
+
+      conditional_sync_update!(
+        scope:               self.class.where(id: id, mandate_id: nil),
+        coalesce_attributes: { mandate_id: mandate.id }
+      )
+      self
+    end
+
     def mollie_record
       Mollie::Payment.get(mollie_id)
     end
@@ -166,7 +185,7 @@ module MolliePay
       attrs
     end
 
-    private_class_method def self.mollie_coalesce_attributes(mp, existing_subscription_id:)
+    private_class_method def self.mollie_coalesce_attributes(mp, customer:, existing_subscription_id:, existing_mandate_id:)
       coalesce = {}
 
       timestamp_column = TIMESTAMP_COLUMNS[mp.status]
@@ -178,6 +197,12 @@ module MolliePay
       if mp.subscription_id.present? && existing_subscription_id.nil?
         subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
         coalesce[:subscription_id] = subscription_id if subscription_id
+      end
+
+      mollie_mandate_id = mp.try(:mandate_id)
+      if mollie_mandate_id.present? && existing_mandate_id.nil?
+        mandate_id = Mandate.where(customer_id: customer.id, mollie_id: mollie_mandate_id).pick(:id)
+        coalesce[:mandate_id] = mandate_id if mandate_id
       end
 
       coalesce

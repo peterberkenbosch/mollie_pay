@@ -338,5 +338,58 @@ module MolliePay
       assert_nothing_raised { mandate.destroy! }
       assert_nil payment.reload.mandate_id
     end
+
+    test "record_from_mollie_payment links payment before on_mollie_mandate_created runs" do
+      customer = mollie_pay_customers(:acme)
+      payment = Payment.create!(
+        customer: customer, mollie_id: "tr_mandate_hook_link", status: "paid",
+        sequence_type: "first", amount: BigDecimal("10.00"), currency: "EUR"
+      )
+      mollie_payment = OpenStruct.new(mandate_id: "mdt_hook_linked")
+      mollie_mandate = OpenStruct.new(id: "mdt_hook_linked", status: "valid", method: "directdebit")
+
+      linked_payment_ids_in_hook = nil
+      Organization.define_method(:on_mollie_mandate_created) do |mandate|
+        linked_payment_ids_in_hook = mandate.payments.pluck(:id)
+      end
+
+      Mollie::Customer::Mandate.stub(:get, mollie_mandate) do
+        perform_enqueued_jobs(only: NotifyBillableJob) do
+          Mandate.record_from_mollie_payment(payment, mollie_payment)
+        end
+      end
+
+      mandate = Mandate.find_by!(mollie_id: "mdt_hook_linked")
+      assert_equal mandate, payment.reload.mandate
+      assert_equal [ payment.id ], linked_payment_ids_in_hook
+    ensure
+      Organization.remove_method(:on_mollie_mandate_created) if Organization.instance_methods(false).include?(:on_mollie_mandate_created)
+    end
+
+    test "record_from_mollie_mandate still enqueues mandate_created if payment was deleted mid-flight" do
+      customer = mollie_pay_customers(:acme)
+      payment = Payment.create!(
+        customer: customer, mollie_id: "tr_mandate_deleted_payment", status: "paid",
+        sequence_type: "first", amount: BigDecimal("10.00"), currency: "EUR"
+      )
+      Payment.where(id: payment.id).delete_all
+      mollie_mandate = OpenStruct.new(id: "mdt_payment_deleted", status: "valid", method: "directdebit")
+
+      mandate = Mandate.record_from_mollie_mandate(mollie_mandate, customer, payment: payment)
+
+      assert_equal "valid", mandate.reload.status
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_mandate_created, mandate ]
+    end
+
+    test "record_from_mollie_payment and refresh_pending_from_mollie_payment handle missing or blank mandate_id" do
+      payment = mollie_pay_payments(:acme_first)
+      minimal_mp = Object.new
+      blank_mp = OpenStruct.new(mandate_id: "")
+
+      assert_nil Mandate.record_from_mollie_payment(payment, minimal_mp)
+      assert_nil Mandate.record_from_mollie_payment(payment, blank_mp)
+      assert_nil Mandate.refresh_pending_from_mollie_payment(payment, minimal_mp)
+      assert_nil Mandate.refresh_pending_from_mollie_payment(payment, blank_mp)
+    end
   end
 end
