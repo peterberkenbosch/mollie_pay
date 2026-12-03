@@ -83,33 +83,77 @@ guaranteed to be persisted and `"valid"`, even for iDEAL or Pay by Bank
 mandates that start as `"pending"`. When a customer re-authorizes after an
 earlier account bounced, an existing local subscription for that `name` may
 still be `active` or `pending`, and `mollie_subscribe` returns it unchanged.
-Because hooks run at least once in `NotifyBillableJob`, check whether that
-subscription already targets `mandate` before canceling it:
+
+Because `NotifyBillableJob` delivers hooks at least once and pending mandates
+can activate out of order, comparing only against the active subscription's
+current `mandate_id` is not safe: a delayed or retried hook for an older
+still-valid mandate would cancel the subscription on the newer mandate and
+recreate it on the old one. Two concurrent hook executions for the same
+subscription can also race between canceling and re-subscribing.
+
+To re-authorize safely:
+
+1. Persist which first payment (or mandate) the host currently intends to use
+   before redirecting the customer to Mollie's checkout, and ignore hooks for
+   superseded mandates before canceling any subscription.
+2. Serialize concurrent hook executions for the same billable and subscription
+   name (for example with Solid Queue's `limits_concurrency` or your job
+   backend's equivalent per-subscription lock — never hold a database
+   transaction or row lock open across Mollie HTTP calls).
 
 ```ruby
+# 1. Record the intended first payment before redirecting to Mollie checkout:
+payment = current_organization.mollie_pay_first(
+  amount:      BigDecimal("0.01"),
+  description: "Update payment method"
+)
+current_organization.update!(intended_mandate_payment_id: payment.id)
+redirect_to payment.checkout_url, allow_other_host: true
+```
+
+```ruby
+# 2. Enqueue a serialized job from your billable model's hook:
 def on_mollie_mandate_created(mandate)
-  existing = mollie_subscriptions.where(
-    status: MolliePay::Subscription::ACTIVE_STATUSES,
-    name:   "default"
-  ).first
+  ReauthorizeSubscriptionJob.perform_later(self, mandate)
+end
+```
 
-  if existing
-    existing_mandate_id = begin
-      existing.mollie_record.mandate_id
-    rescue Mollie::ResourceNotFoundError
-      nil
+```ruby
+# 3. Ignore superseded mandates and serialize cancel + subscribe per subscription:
+class ReauthorizeSubscriptionJob < ApplicationJob
+  limits_concurrency to: 1, key: ->(organization, _mandate) { [ organization.id, "default" ] }
+  retry_on StandardError, wait: :polynomially_longer, attempts: 5
+
+  def perform(organization, mandate)
+    organization.reload
+
+    intended_payment_id = organization.intended_mandate_payment_id
+    return unless intended_payment_id.present?
+    return unless mandate.payments.where(id: intended_payment_id).exists?
+
+    existing = organization.mollie_subscriptions.where(
+      status: MolliePay::Subscription::ACTIVE_STATUSES,
+      name:   "default"
+    ).first
+
+    if existing
+      existing_mandate_id = begin
+        existing.mollie_record.mandate_id
+      rescue Mollie::ResourceNotFoundError
+        nil
+      end
+      return if existing_mandate_id == mandate.mollie_id
+
+      organization.mollie_cancel_subscription(name: "default")
     end
-    return if existing_mandate_id == mandate.mollie_id
 
-    mollie_cancel_subscription(name: "default")
+    organization.mollie_subscribe(
+      amount:      BigDecimal("25.00"),
+      interval:    "1 month",
+      description: "Monthly plan",
+      mandate:     mandate
+    )
   end
-
-  mollie_subscribe(
-    amount:      BigDecimal("25.00"),
-    interval:    "1 month",
-    description: "Monthly plan",
-    mandate:     mandate
-  )
 end
 ```
 
