@@ -2,9 +2,11 @@ module MolliePay
   class Subscription < ApplicationRecord
     include MolliePay::Syncable
 
-    STATUSES        = %w[ pending active suspended canceled completed ].freeze
-    ACTIVE_STATUSES = %w[ pending active ].freeze
-    ALLOWED_FROM    = {
+    STATUSES                  = %w[ pending active suspended canceled completed ].freeze
+    ACTIVE_STATUSES           = %w[ pending active ].freeze
+    PAYMENT_PAGE_LIMIT        = 250
+    MAX_PAYMENT_SYNC_ATTEMPTS = 3
+    ALLOWED_FROM              = {
       "pending"   => [].freeze,
       "active"    => %w[ pending suspended ].freeze,
       "suspended" => %w[ pending active ].freeze,
@@ -90,6 +92,22 @@ module MolliePay
       self
     end
 
+    def sync_with_mollie(expected_version: Syncable::UNTRACKED)
+      ms = fetch_mollie_subscription
+
+      if ms.nil?
+        Rails.logger.warn("[MolliePay] Subscription #{mollie_id} returned 404 from Mollie — marking canceled locally")
+        mark_canceled! { notify_billable(status: "canceled") }
+      else
+        ensure_persisted_for_sync!
+        sync_payments_from_mollie(ms)
+        ensure_persisted_for_sync! if expected_version.equal?(Syncable::UNTRACKED)
+
+        self.class.record_from_mollie(ms, expected_version: expected_version)
+        reload
+      end
+    end
+
     def mollie_record
       Mollie::Customer::Subscription.get(mollie_id, customer_id: customer.mollie_id)
     end
@@ -101,5 +119,58 @@ module MolliePay
     def canceled?
       status == "canceled"
     end
+
+    private
+
+      def fetch_mollie_subscription
+        mollie_record
+      rescue Mollie::ResourceNotFoundError
+        nil
+      end
+
+      def ensure_persisted_for_sync!
+        unless self.class.uncached { self.class.exists?(id: id) }
+          raise ActiveRecord::RecordNotFound, "MolliePay::Subscription##{id} was deleted during sync"
+        end
+      end
+
+      def sync_payments_from_mollie(ms)
+        local_payments = self.class.uncached { payments.index_by(&:mollie_id) }
+        page = ms.payments(limit: PAYMENT_PAGE_LIMIT)
+
+        while page
+          page.each do |mp|
+            record_subscription_payment(mp, local_payments[mp.id])
+          end
+
+          page = page.links&.dig("next", "href").present? ? page.next : nil
+        end
+      end
+
+      def record_subscription_payment(mp, local_payment)
+        unless local_payment && Payment.synced_with_mollie?(local_payment, mp, customer: customer)
+          Payment.record_from_mollie(mp, expected_version: local_payment&.sync_version)
+        end
+      rescue MolliePay::StaleSyncError
+        refetch_subscription_payment(mp.id)
+      end
+
+      def refetch_subscription_payment(payment_mollie_id)
+        attempts = 0
+
+        MolliePay::ApplicationRecord.uncached do
+          begin
+            attempts += 1
+            expected_version = Payment.where(mollie_id: payment_mollie_id).pick(:sync_version)
+            Payment.record_from_mollie(Mollie::Payment.get(payment_mollie_id), expected_version: expected_version)
+          rescue MolliePay::StaleSyncError
+            if attempts < MAX_PAYMENT_SYNC_ATTEMPTS
+              retry
+            else
+              raise
+            end
+          end
+        end
+      end
   end
 end
