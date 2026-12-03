@@ -107,6 +107,17 @@ current_organization.mollie_subscribe(
 )
 ```
 
+Pin a subscription to a specific valid mandate (for example, inside
+`on_mollie_mandate_created(mandate)` when a customer has more than one valid
+mandate):
+
+```ruby
+current_organization.mollie_subscribe(
+  amount: BigDecimal("25.00"), interval: "1 month", description: "Monthly plan",
+  mandate: mandate
+)
+```
+
 ### One-off payment
 
 ```ruby
@@ -290,7 +301,7 @@ class Organization < ApplicationRecord
   include MolliePay::Billable
 
   def on_mollie_mandate_created(mandate)
-    # Mandate is valid, safe to subscribe
+    # Mandate is valid and linked via mandate.payments — safe to subscribe with mandate: mandate
   end
 
   def on_mollie_payment_paid(payment)
