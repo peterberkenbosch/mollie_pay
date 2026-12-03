@@ -91,6 +91,23 @@ module MolliePay
       payment
     end
 
+    def self.synced_with_mollie?(payment, mp, customer:)
+      return false unless STATUSES.include?(mp.status)
+      return true if strictly_stale?(payment.status, mp.status)
+      return false if payment.status != mp.status
+      return false if mp.status == "paid" && payment.first_payment?
+
+      coalesce = mollie_coalesce_attributes(
+        mp,
+        customer:                 customer,
+        existing_subscription_id: payment.subscription_id,
+        existing_mandate_id:      payment.mandate_id
+      )
+
+      attributes_match?(payment, mollie_attributes(mp, customer)) &&
+        coalesce_attributes_settled?(payment, coalesce)
+    end
+
     def notify_billable(mollie_payment = nil, status: self.status)
       billable = customer.owner
 

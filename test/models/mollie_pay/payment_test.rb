@@ -1325,6 +1325,158 @@ module MolliePay
       assert_equal 1, payment.sync_version
     end
 
+    test "synced_with_mollie? returns true for converged or strictly stale recurring payments" do
+      customer = mollie_pay_customers(:acme)
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      mollie_time = Time.utc(2026, 4, 1, 10, 0, 0)
+      payment = Payment.create!(
+        customer: customer,
+        subscription: subscription,
+        mollie_id: "tr_synced_check",
+        status: "paid",
+        paid_at: Time.current,
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring",
+        amount_refunded: BigDecimal("0.00"),
+        amount_charged_back: BigDecimal("0.00")
+      )
+
+      matching_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        subscription_id: subscription.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: mollie_time
+      )
+      assert Payment.synced_with_mollie?(payment, matching_mp, customer: customer)
+
+      stale_mp = stub_mollie_payment(
+        id: payment.mollie_id,
+        status: "pending",
+        customer_id: customer.mollie_id,
+        subscription_id: subscription.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: mollie_time
+      )
+      assert Payment.synced_with_mollie?(payment, stale_mp, customer: customer)
+    end
+
+    test "synced_with_mollie? returns false when status, tracked amounts, coalesce fields, or first-payment mandate refresh need syncing" do
+      customer = mollie_pay_customers(:acme)
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      mollie_time = Time.utc(2026, 4, 1, 10, 0, 0)
+      payment = Payment.create!(
+        customer: customer,
+        subscription: subscription,
+        mollie_id: "tr_unsynced_check",
+        status: "paid",
+        paid_at: Time.current,
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring",
+        amount_refunded: BigDecimal("0.00"),
+        amount_charged_back: BigDecimal("25.00")
+      )
+
+      base_args = {
+        id: payment.mollie_id,
+        status: "paid",
+        customer_id: customer.mollie_id,
+        subscription_id: subscription.mollie_id,
+        sequence_type: "recurring",
+        amount_value: "25.00",
+        amount_currency: "EUR",
+        created_at: mollie_time
+      }
+
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, amount_refunded: OpenStruct.new(value: "10.00", currency: "EUR")),
+        customer: customer
+      )
+
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, amount_charged_back: OpenStruct.new(value: "0.00", currency: "EUR")),
+        customer: customer
+      )
+
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, amount_captured: OpenStruct.new(value: "25.00", currency: "EUR")),
+        customer: customer
+      )
+
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, amount_remaining: OpenStruct.new(value: "15.00", currency: "EUR")),
+        customer: customer
+      )
+
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, status: "nonsense"),
+        customer: customer
+      )
+
+      pending_payment = Payment.create!(
+        customer: customer,
+        subscription: subscription,
+        mollie_id: "tr_unsynced_pending",
+        status: "pending",
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring"
+      )
+      assert_not Payment.synced_with_mollie?(
+        pending_payment,
+        stub_mollie_payment(**base_args, id: pending_payment.mollie_id, status: "failed"),
+        customer: customer
+      )
+
+      payment.update_columns(created_at_mollie: nil)
+      assert_not Payment.synced_with_mollie?(payment, stub_mollie_payment(**base_args), customer: customer)
+
+      payment.update_columns(created_at_mollie: mollie_time, paid_at: nil)
+      assert_not Payment.synced_with_mollie?(payment, stub_mollie_payment(**base_args), customer: customer)
+
+      payment.update_columns(paid_at: Time.current, subscription_id: nil)
+      assert_not Payment.synced_with_mollie?(payment, stub_mollie_payment(**base_args), customer: customer)
+
+      paid_first = Payment.create!(
+        customer: customer,
+        mollie_id: "tr_unsynced_first",
+        status: "paid",
+        paid_at: Time.current,
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("0.00"),
+        currency: "EUR",
+        sequence_type: "first"
+      )
+      assert_not Payment.synced_with_mollie?(
+        paid_first,
+        stub_mollie_payment(
+          id: paid_first.mollie_id,
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "first",
+          amount_value: "0.00",
+          amount_currency: "EUR",
+          created_at: mollie_time
+        ),
+        customer: customer
+      )
+    end
+
     private
 
     def stub_mollie_payment(id:, status:, customer_id:, sequence_type:, amount_value:, amount_currency:,

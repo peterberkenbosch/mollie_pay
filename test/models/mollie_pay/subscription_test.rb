@@ -595,27 +595,45 @@ module MolliePay
       assert_equal BigDecimal("25.00"), existing.amount
     end
 
-    test "mark_canceled! transitions non-terminal subscription, bumps sync_version, and preserves terminal states" do
+    test "mark_canceled! transitions non-terminal subscription, yields once on transition, bumps sync_version, and preserves terminal states" do
       active = mollie_pay_subscriptions(:acme_monthly)
       assert_equal 0, active.sync_version
 
-      returned = active.mark_canceled!
+      yielded = []
+      returned = active.mark_canceled! { |sub| yielded << sub }
       assert_same active, returned
+      assert_equal [ active ], yielded
       assert_equal "canceled", active.status
       assert_not_nil active.canceled_at
       assert_equal 1, active.sync_version
 
       original_canceled_at = active.canceled_at
-      active.mark_canceled!
+      active.mark_canceled! { |sub| yielded << sub }
+      assert_equal [ active ], yielded
       assert_equal original_canceled_at, active.canceled_at
       assert_equal 1, active.sync_version
 
       completed = mollie_pay_subscriptions(:acme_addon)
       completed.update_columns(status: "completed", canceled_at: nil, sync_version: 2)
-      completed.mark_canceled!
+      completed.mark_canceled! { |sub| yielded << sub }
+      assert_equal [ active ], yielded
       assert_equal "completed", completed.status
       assert_nil completed.canceled_at
       assert_equal 2, completed.sync_version
+
+      pending_sub = Subscription.create!(
+        customer: mollie_pay_customers(:acme),
+        mollie_id: "sub_pending_cancel_yield",
+        status: "pending",
+        amount: BigDecimal("15.00"),
+        currency: "EUR",
+        interval: "1 month",
+        name: "pending_addon"
+      )
+      returned_without_block = pending_sub.mark_canceled!
+      assert_same pending_sub, returned_without_block
+      assert_equal "canceled", pending_sub.status
+      assert_not_nil pending_sub.canceled_at
     end
 
     test "record_swap! updates active or pending subscription, bumps sync_version, validates inputs, and preserves terminal states" do

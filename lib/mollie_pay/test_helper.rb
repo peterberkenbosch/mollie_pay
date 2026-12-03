@@ -524,6 +524,7 @@ module MolliePay
     # specially so you can pass `amount_value: "50.00"`.
     def mollie_fixture(name, **overrides)
       json = JSON.parse(File.read(File.join(FIXTURES_PATH, "#{name}.json")))
+      explicit_links = overrides.key?(:_links)
 
       # Handle amount shorthand: amount_value and amount_currency
       if overrides.key?(:amount_value) || overrides.key?(:amount_currency)
@@ -544,12 +545,32 @@ module MolliePay
         json[camelize(key.to_s)] = value
       end
 
+      rewrite_subscription_links!(json) if name.to_s == "subscription" && !explicit_links
+
       json.to_json
     end
 
+    def rewrite_subscription_links!(json)
+      links = json["_links"]
+      return unless links.is_a?(Hash)
+
+      customer_id = json["customerId"]
+      subscription_id = json["id"]
+      return unless customer_id.present? && subscription_id.present?
+
+      customer_url = "#{MOLLIE_API_BASE}/customers/#{customer_id}"
+      subscription_url = "#{customer_url}/subscriptions/#{subscription_id}"
+      links["self"]["href"] = subscription_url if links["self"].is_a?(Hash)
+      links["customer"]["href"] = customer_url if links["customer"].is_a?(Hash)
+      links["payments"]["href"] = "#{subscription_url}/payments" if links["payments"].is_a?(Hash)
+    end
+
     def camelize(snake_str)
-      parts = snake_str.split("_")
-      parts[0] + parts[1..].map(&:capitalize).join
+      prefix = snake_str[/\A_+/].to_s
+      parts = snake_str.delete_prefix(prefix).split("_")
+      return prefix if parts.empty?
+
+      prefix + parts[0] + parts[1..].map(&:capitalize).join
     end
   end
 end

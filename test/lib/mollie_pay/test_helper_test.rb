@@ -253,5 +253,22 @@ module MolliePay
       response = fake_mollie_refund
       assert_equal "queued", response.status
     end
+
+    test "mollie_fixture rewrites subscription _links from id and customer_id and preserves explicit _links overrides" do
+      rewritten = JSON.parse(mollie_fixture("subscription", id: "sub_acme123", customer_id: "cst_acme123"))
+
+      assert_equal "https://api.mollie.com/v2/customers/cst_acme123/subscriptions/sub_acme123",
+                   rewritten.dig("_links", "self", "href")
+      assert_equal "https://api.mollie.com/v2/customers/cst_acme123",
+                   rewritten.dig("_links", "customer", "href")
+      assert_equal "https://api.mollie.com/v2/customers/cst_acme123/subscriptions/sub_acme123/payments",
+                   rewritten.dig("_links", "payments", "href")
+
+      custom_links = { "self" => { "href" => "https://example.test/custom", "type" => "application/hal+json" } }
+      overridden = JSON.parse(mollie_fixture("subscription", id: "sub_acme123", customer_id: "cst_acme123", _links: custom_links))
+
+      assert_equal custom_links, overridden["_links"]
+      assert_not overridden.key?("Links")
+    end
   end
 end

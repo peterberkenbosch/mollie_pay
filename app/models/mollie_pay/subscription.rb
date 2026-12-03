@@ -69,11 +69,12 @@ module MolliePay
     end
 
     def mark_canceled!
-      conditional_sync_update!(
+      updated = conditional_sync_update!(
         from_status:         ALLOWED_FROM.fetch("canceled"),
         attributes:          { status: "canceled" },
         coalesce_attributes: { canceled_at: Time.current }
       )
+      yield self if updated && block_given?
       self
     end
 
