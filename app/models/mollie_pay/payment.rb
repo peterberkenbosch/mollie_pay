@@ -29,6 +29,7 @@ module MolliePay
 
     belongs_to :customer
     belongs_to :subscription, optional: true
+    belongs_to :mandate,      optional: true
     has_many   :refunds,      dependent: :destroy
     has_many   :chargebacks,  dependent: :destroy
 

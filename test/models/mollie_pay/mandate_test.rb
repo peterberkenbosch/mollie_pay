@@ -318,5 +318,25 @@ module MolliePay
       assert pending_for_status.record_status("valid")
       assert_equal "invalid", pending_for_status.status
     end
+
+    test "destroying a mandate nullifies linked payments without foreign key errors" do
+      customer = mollie_pay_customers(:acme)
+      mandate = Mandate.create!(customer: customer, mollie_id: "mdt_destroy_nullify", status: "valid", method: "directdebit")
+      payment = Payment.create!(
+        customer:      customer,
+        mandate:       mandate,
+        mollie_id:     "tr_mandate_destroy_nullify",
+        status:        "paid",
+        sequence_type: "first",
+        amount:        BigDecimal("10.00"),
+        currency:      "EUR"
+      )
+
+      assert_equal mandate, payment.reload.mandate
+      assert_includes mandate.payments, payment
+
+      assert_nothing_raised { mandate.destroy! }
+      assert_nil payment.reload.mandate_id
+    end
   end
 end

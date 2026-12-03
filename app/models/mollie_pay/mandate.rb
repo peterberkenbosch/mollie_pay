@@ -10,6 +10,7 @@ module MolliePay
     }.freeze
 
     belongs_to :customer
+    has_many   :payments, dependent: :nullify
 
     validates :mollie_id, presence: true, uniqueness: true
     validates :status,    inclusion: { in: STATUSES }

@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_02_000002) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_03_000001) do
   create_table "mollie_pay_chargebacks", id: :string, force: :cascade do |t|
     t.decimal "amount", precision: 15, scale: 4, default: "0.0", null: false
     t.datetime "created_at", null: false
@@ -70,8 +70,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_02_000002) do
     t.datetime "updated_at", null: false
     t.integer "sync_version", default: 0, null: false
     t.datetime "created_at_mollie"
+    t.string "mandate_id"
     t.index ["customer_id", "status"], name: "index_mollie_pay_payments_on_customer_id_and_status"
     t.index ["customer_id"], name: "index_mollie_pay_payments_on_customer_id"
+    t.index ["mandate_id"], name: "index_mollie_pay_payments_on_mandate_id"
     t.index ["mollie_id"], name: "index_mollie_pay_payments_on_mollie_id", unique: true
     t.index ["subscription_id"], name: "index_mollie_pay_payments_on_subscription_id"
   end
@@ -136,6 +138,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_02_000002) do
   add_foreign_key "mollie_pay_chargebacks", "mollie_pay_payments", column: "payment_id"
   add_foreign_key "mollie_pay_mandates", "mollie_pay_customers", column: "customer_id"
   add_foreign_key "mollie_pay_payments", "mollie_pay_customers", column: "customer_id"
+  add_foreign_key "mollie_pay_payments", "mollie_pay_mandates", column: "mandate_id", on_delete: :nullify
   add_foreign_key "mollie_pay_payments", "mollie_pay_subscriptions", column: "subscription_id"
   add_foreign_key "mollie_pay_refunds", "mollie_pay_payments", column: "payment_id"
   add_foreign_key "mollie_pay_sales_invoices", "mollie_pay_customers", column: "customer_id"
