@@ -21,6 +21,15 @@ class MolliePay::MollieAmountTest < ActiveSupport::TestCase
     assert_equal({ currency: "JPY", value: "0" }, MolliePay.mollie_amount(BigDecimal("0"), currency: "JPY"))
   end
 
+  test "normalizes negative zero and values rounding to zero without a minus sign" do
+    assert_equal({ currency: "EUR", value: "0.00" }, MolliePay.mollie_amount(BigDecimal("-0.0")))
+    assert_equal({ currency: "EUR", value: "0.00" }, MolliePay.mollie_amount(-0.0))
+    assert_equal({ currency: "EUR", value: "0.00" }, MolliePay.mollie_amount(BigDecimal("-0.001")))
+    assert_equal({ currency: "JPY", value: "0" }, MolliePay.mollie_amount(BigDecimal("-0.0"), currency: "JPY"))
+    assert_equal({ currency: "JPY", value: "0" }, MolliePay.mollie_amount(BigDecimal("-0.4"), currency: "JPY"))
+    assert_equal({ currency: "EUR", value: "-10.00" }, MolliePay.mollie_amount(BigDecimal("-10.00")))
+  end
+
   test "refuses amounts that are not finite or have too many digits" do
     [ "Infinity", "NaN", "1e1000000", "100000000.01", "0.12345" ].each do |amount|
       assert_raises(MolliePay::InvalidAmount) { MolliePay.mollie_amount(BigDecimal(amount)) }

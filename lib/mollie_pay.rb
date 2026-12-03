@@ -32,7 +32,9 @@ module MolliePay
     raise InvalidAmount, "#{amount} is not an amount Mollie can take" unless amount_within_precision?(decimal)
 
     places = ZERO_DECIMAL_CURRENCIES.include?(currency) ? 0 : 2
-    whole, fraction = decimal.round(places, BigDecimal::ROUND_HALF_UP).to_s("F").split(".")
+    rounded = decimal.round(places, BigDecimal::ROUND_HALF_UP)
+    rounded = BigDecimal("0") if rounded.zero?
+    whole, fraction = rounded.to_s("F").split(".")
 
     { currency: currency, value: places.zero? ? whole : "#{whole}.#{fraction.ljust(places, "0")}" }
   end
