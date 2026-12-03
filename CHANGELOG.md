@@ -6,12 +6,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Changed
+- Chargeback reconciliation triggered by `Payment.record_from_mollie` now runs
+  asynchronously in `MolliePay::SyncChargebacksJob` (polynomial backoff, 5
+  attempts) so transient Mollie API errors on the chargebacks endpoint retry
+  independently instead of being skipped when payment state has already
+  converged.
 - `MolliePay::Payment` and `mollie_pay_first` now accept a zero amount
   (`BigDecimal("0")`) for `"first"` payments so hosts can establish credit card
   and PayPal mandates without charging a fee. One-off and recurring payments
   still require an amount greater than zero.
 
 ### Added
+- Scheduled subscription syncing for status changes Mollie stops sending
+  webhooks for (`canceled`, `suspended`, `completed`). Schedule
+  `MolliePay::SyncSubscriptionsJob` (for example nightly in Solid Queue's
+  `config/recurring.yml`) to fan out one `MolliePay::SyncSubscriptionJob` per
+  `pending` or `active` subscription on the sweep job's queue. Each sync calls
+  `MolliePay::Subscription#sync_with_mollie` to reconcile missed recurring
+  payments (skipping already-converged local payments) and record subscription
+  status through `Subscription.record_from_mollie` so hooks fire; a `404 Not
+  Found` on the subscription fetch marks the subscription `canceled` locally and
+  enqueues `on_mollie_subscription_canceled`.
 - `MolliePay::Payment#mandate` (`belongs_to :mandate, optional: true`) and
   `MolliePay::Mandate#payments` (`has_many :payments, dependent: :nullify`)
   record the local mandate linked to each synced payment (both newly fetched

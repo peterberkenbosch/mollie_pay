@@ -79,16 +79,33 @@ module MolliePay
       case outcome
       when :inserted
         payment.notify_billable(mp, status: mp.status) if mp.status != "open"
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != 0
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != 0
       when :transitioned
         payment.notify_billable(mp, status: mp.status)
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != previous_amount_charged_back
       when :updated
         Mandate.refresh_pending_from_mollie_payment(payment, mp) if mp.status == "paid" && payment.first_payment?
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != previous_amount_charged_back
       end
 
       payment
+    end
+
+    def self.synced_with_mollie?(payment, mp, customer:)
+      return false unless STATUSES.include?(mp.status)
+      return true if strictly_stale?(payment.status, mp.status)
+      return false if payment.status != mp.status
+      return false if mp.status == "paid" && payment.first_payment?
+
+      coalesce = mollie_coalesce_attributes(
+        mp,
+        customer:                 customer,
+        existing_subscription_id: payment.subscription_id,
+        existing_mandate_id:      payment.mandate_id
+      )
+
+      attributes_match?(payment, mollie_attributes(mp, customer)) &&
+        coalesce_attributes_settled?(payment, coalesce)
     end
 
     def notify_billable(mollie_payment = nil, status: self.status)

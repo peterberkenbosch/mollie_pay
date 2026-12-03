@@ -1253,6 +1253,48 @@ billable.public_send(hook, record)
 This follows the 37signals principle: domain models own their state, ActiveJob
 owns retry/failure tracking. No mutable event records, no intermediate state.
 
+### Syncing subscriptions on a schedule
+
+Mollie does not send webhooks when a subscription's own status changes — when
+Mollie cancels a subscription after failed payment retries, suspends it on an
+invalid mandate, or completes it after `times` charges, no `sub_` webhook
+arrives. Without a scheduled sync, `mollie_subscribed?` stays `true` and
+`on_mollie_subscription_canceled`, `on_mollie_subscription_suspended`, and
+`on_mollie_subscription_completed` never fire.
+
+Schedule `MolliePay::SyncSubscriptionsJob` in your recurring job configuration
+(for example, Solid Queue's `config/recurring.yml`, or cron / Sidekiq-Cron /
+GoodJob):
+
+```yaml
+# config/recurring.yml
+production:
+  mollie_pay_sync_subscriptions:
+    class: MolliePay::SyncSubscriptionsJob
+    schedule: every day at 3am
+```
+
+`SyncSubscriptionsJob` walks every local subscription in
+`MolliePay::Subscription::ACTIVE_STATUSES` (`pending` and `active`) and enqueues
+an isolated `MolliePay::SyncSubscriptionJob` per subscription on the sweep job's
+queue. High-volume apps can schedule the sweep on a dedicated queue (such as
+`queue: low`) so nightly sync traffic never delays live `:default` webhooks.
+Each job reconciles missed subscription payments first, updates the subscription
+status so hooks fire, and cancels the subscription locally (firing
+`on_mollie_subscription_canceled`) if Mollie answers `404 Not Found` for the
+subscription.
+
+- **Never run the sync with a mismatched `test_`/`live_` API key.** Mollie
+  returns `404` when a `test_` key queries `live_` subscriptions (for example in
+  a staging environment loaded from a production backup), which cancels those
+  subscriptions locally and enqueues `on_mollie_subscription_canceled`.
+- **Suspended subscriptions are not re-polled automatically.** Re-check one on
+  demand with `MolliePay::SyncSubscriptionJob.perform_later(subscription)` or
+  `subscription.sync_with_mollie`.
+- **First run on imported subscriptions:** If existing subscriptions were loaded
+  without their historical `MolliePay::Payment` rows, the first sync records
+  them and enqueues their payment hooks — ensure your hooks are idempotent.
+
 ### Error handling in controllers
 
 Add a rescue pattern for all controllers that call the Mollie API:
@@ -1292,6 +1334,7 @@ redirect_to payment.checkout_url, allow_other_host: true
 1. Switch to a `live_` API key
 2. Set `host` to your real domain with HTTPS (e.g. `https://yourapp.com`)
 3. Configure a proper queue backend (Solid Queue, Sidekiq, etc.)
-4. Add rate limiting to the webhook endpoint (see README)
-5. Set up monitoring for failed webhook jobs
-6. Test each payment method in Mollie's test mode before going live
+4. Schedule `MolliePay::SyncSubscriptionsJob` (e.g. nightly in `config/recurring.yml`)
+5. Add rate limiting to the webhook endpoint (see README)
+6. Set up monitoring for failed webhook and sync jobs
+7. Test each payment method in Mollie's test mode before going live

@@ -290,6 +290,46 @@ Chargebacks are detected automatically via payment amount comparison.
 See [docs/webhooks.md](docs/webhooks.md) for details on verification,
 idempotency, chargeback detection, Active Job configuration, and rate limiting.
 
+### Keeping subscriptions in sync
+
+Mollie does not send webhooks when a subscription's own status changes — for
+example, when Mollie cancels a subscription after exhausted payment retries or
+a bank rejection, suspends it because a mandate became invalid, or completes it
+after `times` payments. Schedule `MolliePay::SyncSubscriptionsJob` to keep local
+subscriptions and missed recurring payments in sync:
+
+```yaml
+# config/recurring.yml (Solid Queue)
+production:
+  mollie_pay_sync_subscriptions:
+    class: MolliePay::SyncSubscriptionsJob
+    schedule: every day at 3am
+```
+
+If you use another scheduler (cron, Sidekiq-Cron, GoodJob), enqueue
+`MolliePay::SyncSubscriptionsJob.perform_later` on a schedule.
+
+The sweep selects local subscriptions in `MolliePay::Subscription::ACTIVE_STATUSES`
+(`pending` and `active`) and enqueues one `MolliePay::SyncSubscriptionJob` per
+subscription on the same queue (so scheduling the sweep on a dedicated queue
+isolates sync traffic from `:default` webhooks). Each job reconciles missed or
+updated subscription payments before recording the subscription's status so hooks
+fire, and marks a subscription `canceled` locally (firing
+`on_mollie_subscription_canceled`) if Mollie answers `404 Not Found` for the
+subscription.
+
+- **Do not run with a mismatched API key:** Mollie isolates `test_` and `live_`
+  resources and answers `404` across modes. Running the sync with a `test_` key
+  against a database of `live_` subscriptions (for example, a staging copy of
+  production) will cancel those subscriptions locally.
+- **Suspended subscriptions:** The sweep only walks `pending` and `active`
+  subscriptions. To re-check a `suspended` subscription on demand, enqueue
+  `MolliePay::SyncSubscriptionJob.perform_later(subscription)` or call
+  `subscription.sync_with_mollie`.
+- **Unbackfilled subscriptions:** If you imported existing Mollie subscriptions
+  without their historical `MolliePay::Payment` rows, the first sync inserts
+  those payments and enqueues their payment hooks — keep hooks idempotent.
+
 ## Reacting to events
 
 Override hooks in your billable model. Each hook runs in a background job after
@@ -317,7 +357,7 @@ class Organization < ApplicationRecord
   end
 
   def on_mollie_subscription_canceled(subscription)
-    # Subscription ended
+    # Subscription ended (fires via scheduled MolliePay::SyncSubscriptionsJob)
   end
 
   def on_mollie_refund_processed(refund)
