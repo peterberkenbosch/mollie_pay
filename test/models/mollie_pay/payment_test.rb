@@ -1112,7 +1112,6 @@ module MolliePay
       other_customer = Customer.create!(owner: other_org, mollie_id: "cst_other_mandate")
       other_mandate = Mandate.create!(customer: other_customer, mollie_id: "mdt_other_cust", status: "valid", method: "directdebit")
 
-      # Links existing mandate on insert
       mp_insert = stub_mollie_payment(
         id: "tr_recurring_mandate_insert", status: "paid", customer_id: customer.mollie_id,
         sequence_type: "recurring", amount_value: "25.00", amount_currency: "EUR",
@@ -1121,7 +1120,6 @@ module MolliePay
       inserted = Payment.record_from_mollie(mp_insert)
       assert_equal mandate, inserted.reload.mandate
 
-      # Backfills nil mandate_id on update
       unlinked = Payment.create!(
         customer: customer, mollie_id: "tr_recurring_mandate_backfill", status: "open",
         sequence_type: "recurring", amount: BigDecimal("25.00"), currency: "EUR"
@@ -1134,7 +1132,6 @@ module MolliePay
       Payment.record_from_mollie(mp_backfill)
       assert_equal mandate, unlinked.reload.mandate
 
-      # Unknown remote mandate_id leaves mandate_id nil
       mp_unknown = stub_mollie_payment(
         id: "tr_recurring_mandate_unknown", status: "paid", customer_id: customer.mollie_id,
         sequence_type: "recurring", amount_value: "25.00", amount_currency: "EUR",
@@ -1142,7 +1139,6 @@ module MolliePay
       )
       assert_nil Payment.record_from_mollie(mp_unknown).reload.mandate_id
 
-      # Another customer's mandate_id is never linked
       mp_foreign = stub_mollie_payment(
         id: "tr_recurring_mandate_foreign", status: "paid", customer_id: customer.mollie_id,
         sequence_type: "recurring", amount_value: "25.00", amount_currency: "EUR",
@@ -1240,7 +1236,6 @@ module MolliePay
       assert_equal mandate, payment.reload.mandate
       assert_equal 2, payment.sync_version
 
-      # Once mandate_id is populated, a version-mismatched duplicate converges.
       Payment.record_from_mollie(mp, expected_version: 1)
       assert_equal 2, payment.reload.sync_version
     end
@@ -1248,7 +1243,6 @@ module MolliePay
     test "record_from_mollie links newly fetched valid, pending, and zero-amount first-payment mandates" do
       customer = mollie_pay_customers(:acme)
 
-      # Transition open -> paid with valid mandate
       open_payment = Payment.create!(
         customer: customer, mollie_id: "tr_first_mandate_valid", status: "open",
         sequence_type: "first", amount: BigDecimal("10.00"), currency: "EUR"
@@ -1265,7 +1259,6 @@ module MolliePay
       end
       assert_equal Mandate.find_by!(mollie_id: valid_mm.id), open_payment.reload.mandate
 
-      # Direct insert as paid with pending mandate and zero amount
       pending_mm = OpenStruct.new(id: "mdt_first_pending_0", status: "pending", method: "creditcard")
       inserted_payment = nil
       Mollie::Customer::Mandate.stub(:get, pending_mm) do
@@ -1281,7 +1274,6 @@ module MolliePay
       assert_equal "pending", pending_mandate.status
       assert_equal pending_mandate, inserted_payment.reload.mandate
 
-      # Paid first payment with nil mandate_id leaves mandate nil with no API call
       api_called = false
       Mollie::Customer::Mandate.stub(:get, ->(*) { api_called = true }) do
         no_mandate_payment = Payment.record_from_mollie(
@@ -1311,28 +1303,23 @@ module MolliePay
       )
       assert_equal 0, payment.sync_version
 
-      # nil is a no-op with no version bump
       assert_same payment, payment.attach_mandate!(nil)
       assert_nil payment.reload.mandate_id
       assert_equal 0, payment.sync_version
 
-      # Unsaved mandate raises without bumping sync_version
       unsaved = Mandate.new(customer: customer, mollie_id: "mdt_unsaved", status: "valid", method: "directdebit")
       assert_raises(MolliePay::Error) { payment.attach_mandate!(unsaved) }
       assert_nil payment.reload.mandate_id
       assert_equal 0, payment.sync_version
 
-      # Foreign customer mandate raises without bumping sync_version
       assert_raises(MolliePay::Error) { payment.attach_mandate!(foreign_mandate) }
       assert_nil payment.reload.mandate_id
       assert_equal 0, payment.sync_version
 
-      # Persisted same-customer mandate attaches once and bumps sync_version once
       assert_same payment, payment.attach_mandate!(mandate)
       assert_equal mandate, payment.reload.mandate
       assert_equal 1, payment.sync_version
 
-      # Second call with another mandate is a write-once no-op with no version bump
       assert_same payment, payment.attach_mandate!(second_mandate)
       assert_equal mandate, payment.reload.mandate
       assert_equal 1, payment.sync_version

@@ -570,7 +570,6 @@ module MolliePay
         status:    "valid",
         method:    "directdebit"
       )
-      # Mutate in-memory mollie_id to prove the DB-verified mollie_id is forwarded.
       second_mandate.mollie_id = "mdt_tampered_in_memory"
 
       captured_body = nil
@@ -620,7 +619,6 @@ module MolliePay
 
       pending_mandate = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_sub_pending", status: "pending", method: "directdebit")
       invalid_mandate = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_sub_invalid", status: "valid", method: "directdebit")
-      # Revoke directly in DB while leaving the Ruby object stale as "valid".
       Mandate.where(id: invalid_mandate.id).update_all(status: "invalid")
 
       api_called = false

@@ -136,6 +136,7 @@ module MolliePay
       return self if mandate.nil?
       raise MolliePay::Error, "Mandate must be persisted" unless mandate.persisted?
       raise MolliePay::Error, "Mandate does not belong to this customer" unless mandate.customer_id == customer_id
+      return self if mandate_id_in_database == mandate.id
 
       conditional_sync_update!(
         scope:               self.class.where(id: id, mandate_id: nil),
