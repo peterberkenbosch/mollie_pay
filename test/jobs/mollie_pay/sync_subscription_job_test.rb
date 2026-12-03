@@ -87,7 +87,7 @@ module MolliePay
       subscription.reload
       assert_equal BigDecimal("49.00"), subscription.amount
       assert_equal "1 year", subscription.interval
-      assert_equal 2, subscription.sync_version
+      assert_equal 1, subscription.sync_version
     end
 
     test "discards cleanly on pre-perform deletion and mid-flight deletion for both 200 and 404" do

@@ -5,6 +5,8 @@ module MolliePay
   class SyncSubscriptionsJob < ApplicationJob
     queue_as :default
 
+    retry_on StandardError, wait: :polynomially_longer, attempts: 5
+
     def perform
       Subscription.where(status: Subscription::ACTIVE_STATUSES).select(:id).find_each do |subscription|
         SyncSubscriptionJob.set(queue: queue_name).perform_later(subscription)

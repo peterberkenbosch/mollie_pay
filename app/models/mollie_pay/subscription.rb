@@ -39,13 +39,8 @@ module MolliePay
       subscription, outcome = sync_from_mollie(
         subscription,
         target_status:          ms.status,
-        attributes:             {
-          customer_id: customer.id,
-          amount:      mollie_value_to_decimal(ms.amount),
-          currency:    ms.amount.currency,
-          interval:    ms.interval
-        },
-        coalesce_attributes:    ms.status == "canceled" ? { canceled_at: Time.current } : {},
+        attributes:             mollie_attributes(ms, customer),
+        coalesce_attributes:    mollie_coalesce_attributes(ms),
         insert_attributes:      { name: ms.metadata&.dig("mollie_pay_name") || "default" },
         association_attributes: { customer: customer },
         expected_version:       expected_version
@@ -56,6 +51,16 @@ module MolliePay
       end
 
       subscription
+    end
+
+    def self.synced_with_mollie?(subscription, ms, customer:)
+      return false unless STATUSES.include?(ms.status)
+      return false if ms.customer_id != customer.mollie_id
+      return true if strictly_stale?(subscription.status, ms.status)
+      return false if subscription.status != ms.status
+
+      attributes_match?(subscription, mollie_attributes(ms, customer)) &&
+        coalesce_attributes_settled?(subscription, mollie_coalesce_attributes(ms))
     end
 
     def notify_billable(status: self.status)
@@ -100,11 +105,17 @@ module MolliePay
         Rails.logger.warn("[MolliePay] Subscription #{mollie_id} returned 404 from Mollie — marking canceled locally")
         mark_canceled! { notify_billable(status: "canceled") }
       else
+        local_customer = customer
         ensure_persisted_for_sync!
         sync_payments_from_mollie(ms)
-
-        self.class.record_from_mollie(ms, expected_version: version)
         reload
+
+        unless self.class.synced_with_mollie?(self, ms, customer: local_customer)
+          self.class.record_from_mollie(ms, expected_version: version)
+          reload
+        end
+
+        self
       end
     end
 
@@ -146,7 +157,7 @@ module MolliePay
       end
 
       def sync_payments_from_mollie(ms)
-        local_payments = self.class.uncached { payments.index_by(&:mollie_id) }
+        local_payments = self.class.uncached { Payment.where(subscription_id: id).index_by(&:mollie_id) }
         page = ms.payments(limit: PAYMENT_PAGE_LIMIT)
 
         while page
@@ -187,5 +198,18 @@ module MolliePay
           end
         end
       end
+
+    private_class_method def self.mollie_attributes(ms, customer)
+      {
+        customer_id: customer.id,
+        amount:      mollie_value_to_decimal(ms.amount),
+        currency:    ms.amount.currency,
+        interval:    ms.interval
+      }
+    end
+
+    private_class_method def self.mollie_coalesce_attributes(ms)
+      ms.status == "canceled" ? { canceled_at: Time.current } : {}
+    end
   end
 end

@@ -1337,6 +1337,179 @@ module MolliePay
       assert_equal [ baseline_transactions, baseline_transactions ], observed
     end
 
+    test "synced_with_mollie? detects converged, strictly stale, and diverged subscriptions" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer = subscription.customer
+      base_args = {
+        id:              subscription.mollie_id,
+        status:          "active",
+        customer_id:     customer.mollie_id,
+        interval:        "1 month",
+        amount_value:    "25.00",
+        amount_currency: "EUR"
+      }
+
+      assert Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args), customer: customer)
+
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, status: "canceled"), customer: customer)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, amount_value: "49.00"), customer: customer)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, amount_currency: "USD"), customer: customer)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, interval: "1 year"), customer: customer)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, customer_id: "cst_other"), customer: customer)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, status: "bogus"), customer: customer)
+
+      subscription.update_columns(status: "canceled", canceled_at: nil)
+      assert_not Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, status: "canceled"), customer: customer)
+
+      subscription.update_columns(canceled_at: Time.current)
+      assert Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, status: "canceled"), customer: customer)
+      assert Subscription.synced_with_mollie?(subscription, stub_mollie_subscription(**base_args, status: "active"), customer: customer)
+    end
+
+    test "sync_with_mollie skips SQL UPDATE when subscription is unchanged or strictly stale" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      old_updated_at = 3.days.ago.change(usec: 0)
+      Subscription.where(id: subscription.id).update_all(updated_at: old_updated_at)
+
+      stub_mollie_subscription_get_request(subscription, status: "active", amount_value: "25.00", interval: "1 month")
+      stub_mollie_subscription_payments_request(subscription, payments: [])
+
+      returned = subscription.sync_with_mollie
+
+      assert_same subscription, returned
+      assert_equal 0, subscription.reload.sync_version
+      assert_equal old_updated_at, subscription.updated_at
+
+      addon = mollie_pay_subscriptions(:acme_addon)
+      canceled_at = 1.day.ago.change(usec: 0)
+      addon_url = "#{MOLLIE_API_BASE}/customers/#{addon.customer.mollie_id}/subscriptions/#{addon.mollie_id}"
+      stub_request(:get, addon_url).to_return do
+        Subscription.where(id: addon.id).update_all(status: "canceled", canceled_at: canceled_at, sync_version: 1, updated_at: old_updated_at)
+        {
+          status: 200,
+          body: mollie_fixture("subscription", id: addon.mollie_id, customer_id: addon.customer.mollie_id, status: "active", amount_value: "15.00", interval: "1 month"),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+      stub_mollie_subscription_payments_request(addon, payments: [])
+
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        addon.sync_with_mollie
+      end
+
+      assert_equal "canceled", addon.status
+      assert_equal canceled_at, addon.canceled_at
+      assert_equal 1, addon.sync_version
+      assert_equal old_updated_at, addon.updated_at
+    end
+
+    test "sync_with_mollie updates an existing linked pending recurring payment in place without single-payment re-fetch" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer = subscription.customer
+      pending_payment = Payment.create!(
+        customer: customer,
+        subscription: subscription,
+        mollie_id: "tr_existing_pending_recurring",
+        status: "pending",
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring",
+        created_at_mollie: Time.utc(2026, 3, 15, 12, 0, 0)
+      )
+      paid_payload = JSON.parse(
+        mollie_fixture(
+          "payment",
+          id: pending_payment.mollie_id,
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "recurring",
+          subscription_id: subscription.mollie_id,
+          amount_value: "25.00"
+        )
+      )
+
+      stub_mollie_subscription_get_request(subscription, status: "active", amount_value: "25.00", interval: "1 month")
+      stub_mollie_subscription_payments_request(subscription, payments: [ paid_payload ])
+
+      subscription.sync_with_mollie
+
+      pending_payment.reload
+      assert_equal "paid", pending_payment.status
+      assert_not_nil pending_payment.paid_at
+      assert_equal 1, pending_payment.sync_version
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_subscription_charged, pending_payment ]
+      assert_not_requested :get, "#{MOLLIE_API_BASE}/payments/#{pending_payment.mollie_id}"
+    end
+
+    test "sync_with_mollie re-raises StaleSyncError after exhausting single-payment re-fetch attempts" do
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      customer = subscription.customer
+      mollie_time = Time.utc(2026, 3, 15, 12, 0, 0)
+      contended_payment = Payment.create!(
+        customer: customer,
+        subscription: subscription,
+        mollie_id: "tr_exhausted_refetch",
+        status: "paid",
+        paid_at: mollie_time,
+        created_at_mollie: mollie_time,
+        amount: BigDecimal("25.00"),
+        currency: "EUR",
+        sequence_type: "recurring",
+        amount_refunded: BigDecimal("0.00")
+      )
+      list_payload = JSON.parse(
+        mollie_fixture(
+          "payment",
+          id: contended_payment.mollie_id,
+          status: "paid",
+          customer_id: customer.mollie_id,
+          sequence_type: "recurring",
+          subscription_id: subscription.mollie_id,
+          amount_value: "25.00",
+          amount_refunded: { value: "5.00", currency: "EUR" }
+        )
+      )
+
+      stub_mollie_subscription_get_request(subscription, status: "active", amount_value: "25.00", interval: "1 month")
+      payments_url = "#{MOLLIE_API_BASE}/customers/#{customer.mollie_id}/subscriptions/#{subscription.mollie_id}/payments?limit=250"
+      stub_request(:get, payments_url).to_return do
+        Payment.where(id: contended_payment.id).update_all("sync_version = sync_version + 1")
+        {
+          status: 200,
+          body: { count: 1, _embedded: { payments: [ list_payload ] }, _links: { next: nil } }.to_json,
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      refetch_calls = 0
+      stub_request(:get, "#{MOLLIE_API_BASE}/payments/#{contended_payment.mollie_id}").to_return do
+        refetch_calls += 1
+        Payment.where(id: contended_payment.id).update_all("sync_version = sync_version + 1")
+        {
+          status: 200,
+          body: mollie_fixture(
+            "payment",
+            id: contended_payment.mollie_id,
+            status: "paid",
+            customer_id: customer.mollie_id,
+            sequence_type: "recurring",
+            subscription_id: subscription.mollie_id,
+            amount_value: "25.00",
+            amount_refunded: { value: "10.00", currency: "EUR" }
+          ),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      assert_raises(MolliePay::StaleSyncError) do
+        subscription.sync_with_mollie
+      end
+
+      assert_equal Subscription::MAX_PAYMENT_SYNC_ATTEMPTS, refetch_calls
+      assert_requested :get, "#{MOLLIE_API_BASE}/payments/#{contended_payment.mollie_id}", times: Subscription::MAX_PAYMENT_SYNC_ATTEMPTS
+    end
+
     private
 
       def stub_mollie_subscription_get_request(subscription, **overrides)

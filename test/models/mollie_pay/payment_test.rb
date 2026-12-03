@@ -178,14 +178,13 @@ module MolliePay
         amount_charged_back: OpenStruct.new(value: "5.00", currency: "EUR")
       )
 
-      Chargeback.stub(:sync_for_payment, nil) do
-        payment = Payment.record_from_mollie(mollie_payment)
+      payment = Payment.record_from_mollie(mollie_payment)
 
-        assert_equal BigDecimal("10.00"), payment.amount_refunded
-        assert_equal BigDecimal("90.00"), payment.amount_remaining
-        assert_equal BigDecimal("100.00"), payment.amount_captured
-        assert_equal BigDecimal("5.00"), payment.amount_charged_back
-      end
+      assert_equal BigDecimal("10.00"), payment.amount_refunded
+      assert_equal BigDecimal("90.00"), payment.amount_remaining
+      assert_equal BigDecimal("100.00"), payment.amount_captured
+      assert_equal BigDecimal("5.00"), payment.amount_charged_back
+      assert_enqueued_with job: SyncChargebacksJob, args: [ payment ]
     end
 
     test "record_from_mollie preserves amount tracking when Mollie omits fields" do
@@ -224,12 +223,10 @@ module MolliePay
         amount_charged_back: OpenStruct.new(value: "5.00", currency: "EUR")
       )
 
-      sync_called = false
-      Chargeback.stub(:sync_for_payment, ->(_payment) { sync_called = true }) do
+      assert_enqueued_with job: SyncChargebacksJob, args: [ existing ] do
         Payment.record_from_mollie(mollie_payment)
       end
 
-      assert sync_called, "Chargeback.sync_for_payment should be called when amount_charged_back changes"
       assert_equal BigDecimal("5.00"), existing.reload.amount_charged_back
     end
 
@@ -246,12 +243,9 @@ module MolliePay
         amount_currency: "EUR"
       )
 
-      sync_called = false
-      Chargeback.stub(:sync_for_payment, ->(_payment) { sync_called = true }) do
+      assert_no_enqueued_jobs only: SyncChargebacksJob do
         Payment.record_from_mollie(mollie_payment)
       end
-
-      assert_not sync_called, "Chargeback.sync_for_payment should not be called when amount_charged_back is unchanged"
     end
 
     test "record_from_mollie skips notify_billable when status unchanged" do
@@ -420,19 +414,16 @@ module MolliePay
           )
 
           mandate_refreshed = false
-          chargeback_synced = false
 
           Mandate.stub(:refresh_pending_from_mollie_payment, ->(*) { mandate_refreshed = true }) do
-            Chargeback.stub(:sync_for_payment, ->(*) { chargeback_synced = true }) do
-              result = Payment.record_from_mollie(stale_mp)
+            result = Payment.record_from_mollie(stale_mp)
+            assert_equal terminal_status, result.status
+            assert_not result.changed?, "returned record must not have dirty attributes"
+
+            [ 0, nil ].each do |version|
+              result = Payment.record_from_mollie(stale_mp, expected_version: version)
               assert_equal terminal_status, result.status
               assert_not result.changed?, "returned record must not have dirty attributes"
-
-              [ 0, nil ].each do |version|
-                result = Payment.record_from_mollie(stale_mp, expected_version: version)
-                assert_equal terminal_status, result.status
-                assert_not result.changed?, "returned record must not have dirty attributes"
-              end
             end
           end
 
@@ -444,8 +435,8 @@ module MolliePay
           assert_equal BigDecimal("0.00"), payment.amount_charged_back
           assert_equal 2, payment.sync_version
           assert_no_enqueued_jobs only: NotifyBillableJob
+          assert_no_enqueued_jobs only: SyncChargebacksJob
           assert_not mandate_refreshed
-          assert_not chargeback_synced
         end
       end
     end
@@ -468,10 +459,11 @@ module MolliePay
       )
 
       mandate_calls = 0
-      chargeback_calls = 0
       Mandate.stub(:refresh_pending_from_mollie_payment, ->(*) { mandate_calls += 1 }) do
-        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
-          Payment.record_from_mollie(charged_back_mp)
+        assert_enqueued_jobs 1, only: SyncChargebacksJob do
+          assert_enqueued_with job: SyncChargebacksJob, args: [ existing ] do
+            Payment.record_from_mollie(charged_back_mp)
+          end
         end
       end
 
@@ -482,7 +474,6 @@ module MolliePay
       assert_equal BigDecimal("5.00"), existing.amount_charged_back
       assert_equal 1, existing.sync_version
       assert_equal 1, mandate_calls
-      assert_equal 1, chargeback_calls
       assert_no_enqueued_jobs only: NotifyBillableJob
 
       # nil amounts preserve existing DB values without triggering chargeback sync
@@ -491,7 +482,7 @@ module MolliePay
         sequence_type: "first", amount_value: "10.00", amount_currency: "EUR"
       )
       Mandate.stub(:refresh_pending_from_mollie_payment, nil) do
-        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
+        assert_no_enqueued_jobs only: SyncChargebacksJob do
           Payment.record_from_mollie(omitted_mp)
         end
       end
@@ -502,7 +493,6 @@ module MolliePay
       assert_equal BigDecimal("10.00"), existing.amount_captured
       assert_equal BigDecimal("5.00"), existing.amount_charged_back
       assert_equal 2, existing.sync_version
-      assert_equal 1, chargeback_calls
 
       # 5.00 -> 0.00 chargeback reversal triggers chargeback sync
       reversed_mp = stub_mollie_payment(
@@ -511,15 +501,16 @@ module MolliePay
         amount_charged_back: OpenStruct.new(value: "0.00", currency: "EUR")
       )
       Mandate.stub(:refresh_pending_from_mollie_payment, nil) do
-        Chargeback.stub(:sync_for_payment, ->(*) { chargeback_calls += 1 }) do
-          Payment.record_from_mollie(reversed_mp)
+        assert_enqueued_jobs 1, only: SyncChargebacksJob do
+          assert_enqueued_with job: SyncChargebacksJob, args: [ existing ] do
+            Payment.record_from_mollie(reversed_mp)
+          end
         end
       end
 
       existing.reload
       assert_equal BigDecimal("0.00"), existing.amount_charged_back
       assert_equal 3, existing.sync_version
-      assert_equal 2, chargeback_calls
       assert_no_enqueued_jobs only: NotifyBillableJob
     end
 
@@ -1451,6 +1442,20 @@ module MolliePay
 
       payment.update_columns(paid_at: Time.current, subscription_id: nil)
       assert_not Payment.synced_with_mollie?(payment, stub_mollie_payment(**base_args), customer: customer)
+
+      mandate = mollie_pay_mandates(:acme_mandate)
+      payment.update_columns(subscription_id: subscription.id, mandate_id: nil)
+      assert_not Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, mandate_id: mandate.mollie_id),
+        customer: customer
+      )
+      payment.update_columns(mandate_id: mandate.id)
+      assert Payment.synced_with_mollie?(
+        payment,
+        stub_mollie_payment(**base_args, mandate_id: mandate.mollie_id),
+        customer: customer
+      )
 
       paid_first = Payment.create!(
         customer: customer,

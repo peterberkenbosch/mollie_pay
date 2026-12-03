@@ -66,5 +66,30 @@ module MolliePay
       assert_enqueued_with job: SyncSubscriptionJob, args: [ active_monthly ], queue: "low"
       assert_enqueued_with job: SyncSubscriptionJob, args: [ active_addon ], queue: "low"
     end
+
+    test "retries on transient StandardError during sweep and completes enqueueing" do
+      active_monthly = mollie_pay_subscriptions(:acme_monthly)
+      active_addon = mollie_pay_subscriptions(:acme_addon)
+      attempts = 0
+      original_where = Subscription.method(:where)
+
+      flaky_where = ->(*args, **kwargs) do
+        attempts += 1
+        raise ActiveRecord::StatementInvalid, "database is locked" if attempts == 1
+
+        original_where.call(*args, **kwargs)
+      end
+
+      Subscription.stub(:where, flaky_where) do
+        perform_enqueued_jobs only: SyncSubscriptionsJob do
+          SyncSubscriptionsJob.perform_later
+        end
+      end
+
+      assert_equal 2, attempts
+      assert_enqueued_jobs 2, only: SyncSubscriptionJob
+      assert_enqueued_with job: SyncSubscriptionJob, args: [ active_monthly ], queue: "default"
+      assert_enqueued_with job: SyncSubscriptionJob, args: [ active_addon ], queue: "default"
+    end
   end
 end

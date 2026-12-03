@@ -79,13 +79,13 @@ module MolliePay
       case outcome
       when :inserted
         payment.notify_billable(mp, status: mp.status) if mp.status != "open"
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != 0
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != 0
       when :transitioned
         payment.notify_billable(mp, status: mp.status)
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != previous_amount_charged_back
       when :updated
         Mandate.refresh_pending_from_mollie_payment(payment, mp) if mp.status == "paid" && payment.first_payment?
-        Chargeback.sync_for_payment(payment) if payment.amount_charged_back != previous_amount_charged_back
+        SyncChargebacksJob.perform_later(payment) if payment.amount_charged_back != previous_amount_charged_back
       end
 
       payment

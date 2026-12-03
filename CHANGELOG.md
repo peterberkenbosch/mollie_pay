@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Changed
+- Chargeback reconciliation triggered by `Payment.record_from_mollie` now runs
+  asynchronously in `MolliePay::SyncChargebacksJob` (polynomial backoff, 5
+  attempts) so transient Mollie API errors on the chargebacks endpoint retry
+  independently instead of being skipped when payment state has already
+  converged.
 - `MolliePay::Payment` and `mollie_pay_first` now accept a zero amount
   (`BigDecimal("0")`) for `"first"` payments so hosts can establish credit card
   and PayPal mandates without charging a fee. One-off and recurring payments

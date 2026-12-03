@@ -114,16 +114,22 @@ at-least-once and must be idempotent.
 
 **Scheduled subscription sync:** Mollie sends no webhook for subscription status
 changes (`canceled`, `suspended`, `completed`). Hosts schedule
-`SyncSubscriptionsJob`, which walks `Subscription::ACTIVE_STATUSES` (`pending`,
-`active`) via `find_each` and enqueues `SyncSubscriptionJob.set(queue: queue_name).perform_later(subscription)`.
+`SyncSubscriptionsJob` (`retry_on StandardError`, 5 attempts), which walks
+`Subscription::ACTIVE_STATUSES` (`pending`, `active`) via `find_each` and
+enqueues `SyncSubscriptionJob.set(queue: queue_name).perform_later(subscription)`.
 `SyncSubscriptionJob` reloads the subscription uncached inside `with_stale_sync_retry`
 and calls `Subscription#sync_with_mollie(expected_version:)`. `sync_with_mollie`
-rescues `Mollie::ResourceNotFoundError` strictly around `mollie_record` (marking
+defaults to reading the live `sync_version` before the HTTP call, rescues
+`Mollie::ResourceNotFoundError` strictly around `mollie_record` (marking
 canceled via block-yielding `mark_canceled! { notify_billable(status: "canceled") }`),
-guards mid-flight deletion, reconciles paginated `ms.payments(limit: 250)`
-before calling `Subscription.record_from_mollie` (skipping converged payments via
-`Payment.synced_with_mollie?` and recovering single-payment `StaleSyncError` via
-uncached `Mollie::Payment.get`), and reloads `self`.
+guards mid-flight deletion across payment pages and re-fetches, reconciles
+paginated `ms.payments(limit: 250)` before skipping converged subscriptions via
+`Subscription.synced_with_mollie?` or calling `Subscription.record_from_mollie`
+(skipping converged payments via `Payment.synced_with_mollie?` and recovering
+single-payment `StaleSyncError` via uncached `Mollie::Payment.get`), and reloads
+`self`. Chargeback reconciliation runs asynchronously via `SyncChargebacksJob`
+enqueued from `Payment.record_from_mollie` whenever `amount_charged_back`
+changes, so transient chargeback API errors retry independently.
 
 **Concurrent INSERT race:** `MolliePay::ApplicationRecord.save_new_mollie_record`
 scopes collision recovery strictly to the `new_record?` `INSERT` path, rescuing

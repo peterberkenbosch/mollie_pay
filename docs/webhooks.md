@@ -56,20 +56,22 @@ only `amountChargedBack` changes.
 
 Detection works by comparing `amount_charged_back` before and after the payment
 update in `Payment.record_from_mollie`. When the amount changes,
-`Chargeback.sync_for_payment` fetches individual chargebacks from the Mollie
-API and upserts them locally.
+`MolliePay::SyncChargebacksJob` is enqueued to run `Chargeback.sync_for_payment`,
+which fetches individual chargebacks from the Mollie API and upserts them
+locally with independent retries.
 
 ```
-Payment webhook arrives (tr_xxx)
+Payment webhook or subscription sync (tr_xxx)
   → Payment.record_from_mollie
     → captures previous amount_charged_back
     → updates payment record
     → if amount_charged_back changed:
-        → Chargeback.sync_for_payment(payment)
-          → fetches chargebacks from Mollie API
-          → upserts each chargeback (find_or_initialize_by mollie_id)
-          → enqueues on_mollie_chargeback_received for new chargebacks
-          → enqueues on_mollie_chargeback_reversed when reversed_at is set
+        → SyncChargebacksJob.perform_later(payment)
+          → Chargeback.sync_for_payment(payment)
+            → fetches chargebacks from Mollie API
+            → upserts each chargeback (find_or_initialize_by mollie_id)
+            → enqueues on_mollie_chargeback_received for new chargebacks
+            → enqueues on_mollie_chargeback_reversed when reversed_at is set
 ```
 
 Hooks are dispatched **after** all chargeback records are persisted, preventing
@@ -117,6 +119,7 @@ Webhook jobs are enqueued on the `:default` queue. Processing includes:
 - **Discard policy:** Mollie 404s and locally unknown subscription/refund IDs are discarded immediately, as are next-gen sales invoice events for an invoice with no local record
 - **Idempotency:** `record_from_mollie` uses `find_or_initialize_by` — safe to process the same webhook multiple times
 - **Hooks:** each `on_mollie_*` hook runs in `NotifyBillableJob` on the `:default` queue, with its own retries (polynomial backoff, up to 5 attempts)
+- **Chargebacks:** when `amount_charged_back` changes on a synced payment, `SyncChargebacksJob` reconciles the payment's chargebacks on the `:default` queue with independent retries (polynomial backoff, up to 5 attempts) and discards Mollie 404s or deleted payments
 - **Pending mandates:** when a first payment is paid while its mandate is still `pending`, `RefreshPendingMandateJob` re-fetches the mandate with polynomial backoff, for up to 10 attempts over roughly four hours, until Mollie reports it `valid` or `invalid`
 - **Customer cleanup:** when two calls create an owner's customer at the same time, the call that saves second enqueues `DeleteMollieCustomerJob` to delete the extra customer it created at Mollie, retrying with polynomial backoff (up to 5 attempts) and discarding Mollie 404s
 - **Scheduled subscription sync:** Mollie sends no webhooks for subscription status changes (`canceled`, `suspended`, `completed`). Schedule `SyncSubscriptionsJob` to walk `pending` and `active` subscriptions and fan out one `SyncSubscriptionJob` per subscription on the sweep job's queue. Each `SyncSubscriptionJob` retries transient errors with polynomial backoff (up to 5 attempts), retries `StaleSyncError` (up to 2 job attempts after 3 uncached inline attempts), discards `ActiveJob::DeserializationError`, reconciles missed subscription payments before updating subscription status, and marks the subscription `canceled` locally (firing `on_mollie_subscription_canceled`) when Mollie answers `404` for the subscription itself
