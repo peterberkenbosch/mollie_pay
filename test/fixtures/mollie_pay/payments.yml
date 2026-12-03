@@ -7,6 +7,7 @@ acme_first:
   currency: EUR
   sequence_type: first
   paid_at: <%= 1.week.ago %>
+  created_at_mollie: <%= 1.week.ago %>
 
 acme_recurring:
   id: 019f608e-1539-7d5c-81e8-3542fc7bb999
@@ -18,6 +19,7 @@ acme_recurring:
   currency: EUR
   sequence_type: recurring
   paid_at: <%= 1.day.ago %>
+  created_at_mollie: <%= 1.day.ago %>
 
 acme_oneoff:
   id: 019f608e-1539-749b-b452-c7330d01f5aa
@@ -27,6 +29,7 @@ acme_oneoff:
   amount: "75.00"
   currency: EUR
   sequence_type: oneoff
+  created_at_mollie: <%= 2.hours.ago %>
 
 acme_authorized:
   id: 019f608e-1539-7e11-9c2a-5d0f3a7b8c01
@@ -37,3 +40,4 @@ acme_authorized:
   currency: EUR
   sequence_type: oneoff
   authorized_at: <%= 1.hour.ago %>
+  created_at_mollie: <%= 1.hour.ago %>

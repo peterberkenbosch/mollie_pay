@@ -171,6 +171,9 @@ module MolliePay
       timestamp_column = TIMESTAMP_COLUMNS[mp.status]
       coalesce[timestamp_column] = Time.current if timestamp_column
 
+      created_at_mollie = mp.try(:created_at)
+      coalesce[:created_at_mollie] = created_at_mollie if created_at_mollie.present?
+
       if mp.subscription_id.present? && existing_subscription_id.nil?
         subscription_id = Subscription.where(mollie_id: mp.subscription_id).pick(:id)
         coalesce[:subscription_id] = subscription_id if subscription_id

@@ -573,6 +573,28 @@ module MolliePay
       assert_no_enqueued_jobs only: NotifyBillableJob
     end
 
+    test "delayed recurring payment webhook persists Mollie createdAt in created_at_mollie" do
+      customer = mollie_pay_customers(:acme)
+      subscription = mollie_pay_subscriptions(:acme_monthly)
+      mollie_created_at = "2026-01-15T06:00:00+00:00"
+
+      webmock_mollie_payment_get(
+        "tr_delayed_recurring",
+        status: "paid",
+        customer_id: customer.mollie_id,
+        sequence_type: "recurring",
+        subscription_id: subscription.mollie_id,
+        created_at: mollie_created_at
+      ) do
+        ProcessWebhookJob.perform_now("tr_delayed_recurring")
+      end
+
+      payment = Payment.find_by!(mollie_id: "tr_delayed_recurring")
+      assert_equal Time.utc(2026, 1, 15, 6, 0, 0), payment.created_at_mollie
+      assert_operator payment.created_at_mollie, :<, payment.created_at
+      assert_equal subscription, payment.subscription
+    end
+
     private
 
       def parse_mollie_object(klass, json)

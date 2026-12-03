@@ -99,8 +99,8 @@ provision access, update billing state) but must handle being called more than
 once for the same transition.
 
 Transition timestamps (`paid_at`, `canceled_at`, `failed_at`, `expired_at`,
-`refunded_at`, `mandated_at`) are set once when the transition is first
-observed and never overwritten.
+`refunded_at`, `mandated_at`) and `Payment#created_at_mollie` are set once when
+first observed and never overwritten.
 
 ## Active Job
 
