@@ -7,7 +7,7 @@
 | `mollie_pay_customers` | `mollie_id`, `owner` (polymorphic) | Links your model to a Mollie customer |
 | `mollie_pay_mandates` | `mollie_id`, `status`, `method` | Stored payment methods (SEPA, card, etc.) |
 | `mollie_pay_subscriptions` | `mollie_id`, `status`, `amount`, `interval` | Recurring billing agreements |
-| `mollie_pay_payments` | `mollie_id`, `status`, `amount`, `sequence_type` | Individual payment records |
+| `mollie_pay_payments` | `mollie_id`, `status`, `amount`, `sequence_type`, `mandate_id` | Individual payment records |
 | `mollie_pay_refunds` | `mollie_id`, `status`, `amount` | Refunds against payments |
 | `mollie_pay_chargebacks` | `mollie_id`, `amount`, `reason` | Chargebacks against payments |
 
@@ -25,6 +25,7 @@ Owner (your model)
         ├── Subscriptions (1:N)
         │     └── Payments (1:N, optional)
         └── Mandates (1:N)
+              └── Payments (1:N, optional)
 ```
 
 ### Statuses
@@ -314,7 +315,7 @@ end
 | Error | Raised when |
 |---|---|
 | `MolliePay::ConfigurationError` | `api_key` or `host` is missing at boot, or no `redirect_url` is available |
-| `MolliePay::MandateRequired` | `mollie_subscribe` is called without a valid mandate |
+| `MolliePay::MandateRequired` | `mollie_subscribe` is called without a valid mandate, or with a `mandate:` whose status is not `"valid"` |
 | `MolliePay::SubscriptionNotFound` | `mollie_cancel_subscription` or `mollie_swap_subscription` is called without an active or pending subscription |
 | `MolliePay::PaymentNotCancelable` | `mollie_cancel_payment` is called on a payment Mollie says is not cancelable |
 | `MolliePay::PaymentNotAuthorized` | `mollie_capture` or `mollie_release_authorization` is called on a payment whose live Mollie status is not `authorized` |

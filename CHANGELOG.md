@@ -12,6 +12,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   still require an amount greater than zero.
 
 ### Added
+- `MolliePay::Payment#mandate` (`belongs_to :mandate, optional: true`) and
+  `MolliePay::Mandate#payments` (`has_many :payments, dependent: :nullify`)
+  record the local mandate linked to each synced payment (both newly fetched
+  first-payment mandates and already-stored mandates on recurring payments),
+  persisted before `on_mollie_mandate_created` and `on_mollie_first_payment_paid`
+  hooks are enqueued. Upgrading requires installing and running the new
+  migration: `bin/rails mollie_pay:install:migrations db:migrate`.
+- `Billable#mollie_subscribe` now accepts an optional `mandate:` keyword
+  (`MolliePay::Mandate`), verified against customer ownership and database
+  `"valid"` status and sent to Mollie as `mandateId`, so re-authorizing
+  customers with multiple valid mandates can target the new mandate without
+  revoking older mandates first.
 - `MolliePay::Payment#created_at_mollie` stores Mollie's `createdAt` timestamp
   (populated once from `mp.created_at` in `Payment.record_from_mollie` and
   when creating checkout payments), so hosts can read when Mollie created a

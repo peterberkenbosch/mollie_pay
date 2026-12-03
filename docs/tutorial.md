@@ -745,7 +745,8 @@ def on_mollie_mandate_created(mandate)
   mollie_subscribe(
     amount:      plan_details[:amount],
     interval:    plan_details[:interval],
-    description: "Acme SaaS #{plan_details[:label]} subscription"
+    description: "Acme SaaS #{plan_details[:label]} subscription",
+    mandate:     mandate
   )
 end
 ```
@@ -1121,7 +1122,7 @@ def on_mollie_mandate_created(mandate)
 
   # If first payment covered the full amount (credit card flow),
   # start subscription at next period to avoid double-charging
-  first_payment = mollie_payments.first_payments.paid.order(:paid_at).last
+  first_payment = mandate.payments.first_payments.paid.order(:paid_at).last
   start_date = if first_payment && first_payment.amount >= plan_details[:amount]
     Date.today + plan_details[:interval_duration]
   end
@@ -1130,7 +1131,8 @@ def on_mollie_mandate_created(mandate)
     amount:      plan_details[:amount],
     interval:    plan_details[:interval],
     description: "Acme SaaS #{plan_details[:label]} subscription",
-    start_date:  start_date
+    start_date:  start_date,
+    mandate:     mandate
   )
 end
 ```

@@ -100,8 +100,8 @@ module MolliePay
 
     # === Subscriptions ===
 
-    def mollie_subscribe(amount:, interval:, description:, start_date: nil, name: "default")
-      raise MolliePay::MandateRequired, "No valid mandate on file" unless mollie_mandated?
+    def mollie_subscribe(amount:, interval:, description:, start_date: nil, name: "default", mandate: nil)
+      mandate_mollie_id = verify_subscription_mandate!(mandate)
 
       existing = mollie_subscriptions.where(status: Subscription::ACTIVE_STATUSES, name: name).first
       return existing if existing
@@ -116,6 +116,7 @@ module MolliePay
         metadata:    { mollie_pay_name: name }
       }
       params[:start_date] = start_date.to_s if start_date
+      params[:mandate_id] = mandate_mollie_id if mandate_mollie_id
       ms = Mollie::Customer::Subscription.create(**params, idempotency_key: SecureRandom.uuid)
       Subscription.create!(
         customer:  customer,
@@ -308,6 +309,26 @@ module MolliePay
 
     def verify_mandate_ownership!(mandate)
       raise MolliePay::Error, "Mandate does not belong to this customer" unless mollie_mandates.exists?(id: mandate.id)
+    end
+
+    def verify_subscription_mandate!(mandate)
+      if mandate.nil?
+        raise MolliePay::MandateRequired, "No valid mandate on file" unless mollie_mandated?
+        nil
+      else
+        unless mandate.is_a?(Mandate) && mandate.persisted?
+          raise MolliePay::Error, "Mandate does not belong to this customer"
+        end
+
+        status, mollie_id = mollie_mandates.where(id: mandate.id).pick(:status, :mollie_id)
+        if status.nil?
+          raise MolliePay::Error, "Mandate does not belong to this customer"
+        elsif status != "valid"
+          raise MolliePay::MandateRequired, "Mandate is not valid"
+        else
+          mollie_id
+        end
+      end
     end
 
     def verify_payment_ownership!(payment)

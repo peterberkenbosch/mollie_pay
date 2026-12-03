@@ -562,6 +562,124 @@ module MolliePay
       assert_not called, "Top-level Mollie::Subscription.create should not be called"
     end
 
+    test "mollie_subscribe with mandate sends mandateId in JSON body for the chosen valid mandate" do
+      mollie_pay_subscriptions(:acme_monthly).update!(status: "canceled", canceled_at: Time.current)
+      second_mandate = Mandate.create!(
+        customer:  @org.mollie_customer,
+        mollie_id: "mdt_second_valid",
+        status:    "valid",
+        method:    "directdebit"
+      )
+      second_mandate.mollie_id = "mdt_tampered_in_memory"
+
+      captured_body = nil
+      url = "#{MOLLIE_API_BASE}/customers/#{@org.mollie_customer.mollie_id}/subscriptions"
+      stub_request(:post, url)
+        .with { |req| captured_body = JSON.parse(req.body); true }
+        .to_return(status: 201, body: mollie_fixture("subscription", id: "sub_pinned_mdt"), headers: { "Content-Type" => "application/hal+json" })
+
+      subscription = @org.mollie_subscribe(
+        amount: BigDecimal("25.00"),
+        interval: "1 month",
+        description: "Monthly on second mandate",
+        mandate: second_mandate
+      )
+
+      assert_equal "sub_pinned_mdt", subscription.mollie_id
+      assert_equal "mdt_second_valid", captured_body["mandateId"]
+      assert_requested :post, url, times: 1
+    ensure
+      WebMock.reset!
+    end
+
+    test "mollie_subscribe without mandate omits mandateId from JSON body" do
+      mollie_pay_subscriptions(:acme_monthly).update!(status: "canceled", canceled_at: Time.current)
+
+      captured_body = nil
+      url = "#{MOLLIE_API_BASE}/customers/#{@org.mollie_customer.mollie_id}/subscriptions"
+      stub_request(:post, url)
+        .with { |req| captured_body = JSON.parse(req.body); true }
+        .to_return(status: 201, body: mollie_fixture("subscription", id: "sub_unpinned_mdt"), headers: { "Content-Type" => "application/hal+json" })
+
+      @org.mollie_subscribe(
+        amount: BigDecimal("25.00"),
+        interval: "1 month",
+        description: "Monthly default mandate"
+      )
+
+      assert_not captured_body.key?("mandateId")
+      assert_requested :post, url, times: 1
+    ensure
+      WebMock.reset!
+    end
+
+    test "mollie_subscribe rejects pending or invalid mandate even when another valid mandate exists" do
+      mollie_pay_subscriptions(:acme_monthly).update!(status: "canceled", canceled_at: Time.current)
+      assert @org.mollie_mandated?
+
+      pending_mandate = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_sub_pending", status: "pending", method: "directdebit")
+      invalid_mandate = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_sub_invalid", status: "valid", method: "directdebit")
+      Mandate.where(id: invalid_mandate.id).update_all(status: "invalid")
+
+      api_called = false
+      Mollie::Customer::Subscription.stub(:create, ->(**) { api_called = true; fake_mollie_subscription }) do
+        [ pending_mandate, invalid_mandate ].each do |bad_mandate|
+          error = assert_raises(MolliePay::MandateRequired) do
+            @org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Plan", mandate: bad_mandate)
+          end
+          assert_equal "Mandate is not valid", error.message
+        end
+      end
+
+      assert_not api_called
+    end
+
+    test "mollie_subscribe rejects foreign, unsaved, or non-mandate arguments and owners without a customer" do
+      mollie_pay_subscriptions(:acme_monthly).update!(status: "canceled", canceled_at: Time.current)
+      valid_mandate = mollie_pay_mandates(:acme_mandate)
+
+      other_org = Organization.create!(name: "Foreign Mandate Org", email: "foreign-sub@org.nl")
+      other_customer = Customer.create!(owner: other_org, mollie_id: "cst_foreign_sub")
+      foreign_mandate = Mandate.create!(customer: other_customer, mollie_id: "mdt_foreign_sub", status: "valid", method: "directdebit")
+
+      unsaved_blank = Mandate.new(customer: @org.mollie_customer, mollie_id: "mdt_unsaved_blank", status: "valid", method: "directdebit")
+      unsaved_spoofed_id = Mandate.new(id: valid_mandate.id, customer: @org.mollie_customer, mollie_id: "mdt_spoofed", status: "valid", method: "directdebit")
+      wrong_type = mollie_pay_payments(:acme_first)
+
+      api_called = false
+      Mollie::Customer::Subscription.stub(:create, ->(**) { api_called = true; fake_mollie_subscription }) do
+        [ foreign_mandate, unsaved_blank, unsaved_spoofed_id, wrong_type, "mdt_raw_string" ].each do |bad_mandate|
+          error = assert_raises(MolliePay::Error) do
+            @org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Plan", mandate: bad_mandate)
+          end
+          assert_equal "Mandate does not belong to this customer", error.message
+        end
+
+        no_customer_org = Organization.create!(name: "No Customer Org", email: "nocust-sub@org.nl")
+        error = assert_raises(MolliePay::Error) do
+          no_customer_org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Plan", mandate: valid_mandate)
+        end
+        assert_equal "Mandate does not belong to this customer", error.message
+      end
+
+      assert_not api_called
+    end
+
+    test "mollie_subscribe validates mandate before returning an existing active subscription" do
+      existing = mollie_pay_subscriptions(:acme_monthly)
+      assert existing.active?
+
+      valid_second = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_existing_valid", status: "valid", method: "directdebit")
+      pending_mandate = Mandate.create!(customer: @org.mollie_customer, mollie_id: "mdt_existing_pending", status: "pending", method: "directdebit")
+
+      assert_raises(MolliePay::MandateRequired) do
+        @org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Plan", mandate: pending_mandate)
+      end
+
+      result = @org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Plan", mandate: valid_second)
+      assert_equal existing, result
+    end
+
     test "mollie_cancel_subscription raises without active subscription" do
       org = Organization.create!(name: "New Org", email: "new@org.nl")
       assert_raises(MolliePay::SubscriptionNotFound) do
