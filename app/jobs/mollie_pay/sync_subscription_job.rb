@@ -8,7 +8,7 @@ module MolliePay
 
     def perform(subscription)
       with_stale_sync_retry do
-        reloaded = Subscription.includes(customer: :owner).find(subscription.id)
+        reloaded = Subscription.includes(:customer).find(subscription.id)
         reloaded.sync_with_mollie(expected_version: reloaded.sync_version)
       end
     rescue ActiveRecord::RecordNotFound

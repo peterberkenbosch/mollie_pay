@@ -6,7 +6,7 @@ module MolliePay
     queue_as :default
 
     def perform
-      Subscription.where(status: Subscription::ACTIVE_STATUSES).find_each do |subscription|
+      Subscription.where(status: Subscription::ACTIVE_STATUSES).select(:id).find_each do |subscription|
         SyncSubscriptionJob.set(queue: queue_name).perform_later(subscription)
       end
     end
