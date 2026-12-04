@@ -237,8 +237,8 @@ module MolliePay
     def mollie_cancel_refund(refund)
       refund_mollie_id, payment_mollie_id = verify_refund_ownership!(refund)
 
-      mollie_refund = Mollie::Payment::Refund.get(refund_mollie_id, payment_id: payment_mollie_id)
-      if mollie_refund.status == "canceled"
+      mollie_refund = fetch_mollie_refund(refund_mollie_id, payment_mollie_id)
+      if mollie_refund.nil? || mollie_refund.status == "canceled"
         refund.mark_canceled!
       elsif Refund::CANCELABLE_STATUSES.include?(mollie_refund.status)
         Mollie::Payment::Refund.delete(refund_mollie_id, payment_id: payment_mollie_id)
@@ -363,6 +363,27 @@ module MolliePay
       else
         [ refund_mollie_id, payment_mollie_id ]
       end
+    end
+
+    # Mollie's GET /v2/payments/{paymentId}/refunds/{refundId} documents 404
+    # for both unknown IDs and canceled refunds. Confirm the parent payment
+    # still exists before treating a 404 as canceled so an API-key or mode
+    # mismatch still raises.
+    def fetch_mollie_refund(refund_mollie_id, payment_mollie_id)
+      Mollie::Payment::Refund.get(refund_mollie_id, payment_id: payment_mollie_id)
+    rescue Mollie::ResourceNotFoundError => error
+      if mollie_payment_exists?(payment_mollie_id)
+        nil
+      else
+        raise error
+      end
+    end
+
+    def mollie_payment_exists?(payment_mollie_id)
+      Mollie::Payment.get(payment_mollie_id)
+      true
+    rescue Mollie::ResourceNotFoundError
+      false
     end
 
     # Fetches the live payment so a delayed webhook cannot allow or block the

@@ -9,9 +9,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `Billable#mollie_cancel_refund(refund)` cancels a `queued` or `pending` refund
   via `DELETE /v2/payments/:payment_id/refunds/:refund_id` after verifying
   database ownership and live Mollie status, converges idempotently when live
-  status is already `canceled`, raises `MolliePay::RefundNotCancelable` for
-  `processing`/`refunded`/`failed` refunds, and updates the local record via
-  SQL-guarded `MolliePay::Refund#mark_canceled!`.
+  status is already `canceled` (or when Mollie returns `404` for a canceled
+  refund whose parent payment still exists), raises
+  `MolliePay::RefundNotCancelable` for `processing`/`refunded`/`failed` refunds,
+  and updates the local record via SQL-guarded
+  `MolliePay::Refund#mark_canceled!`.
 - `MolliePay::Refund::CANCELABLE_STATUSES`, `MolliePay::Refund.canceled`,
   `MolliePay::Refund#canceled?`, `MolliePay::RefundNotCancelable`, and the
   `stub_mollie_refund_cancel` test helper.
