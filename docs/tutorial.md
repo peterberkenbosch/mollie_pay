@@ -16,7 +16,7 @@ pages and webhook processing.
 
 **Prerequisites:**
 
-- Ruby 3.2+ and Rails 8.1+
+- Ruby 3.3+ and Rails 8.1+
 - A [Mollie account](https://my.mollie.com/dashboard/signup/7878281?lang=nl) (free to create)
 - A Mollie **test** API key (starts with `test_`)
 - [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or [ngrok](https://ngrok.com) for webhook tunneling
@@ -41,7 +41,7 @@ The `--css=tailwind` flag sets up Tailwind CSS via the `tailwindcss-rails` gem.
 Add to your `Gemfile`:
 
 ```ruby
-gem "mollie_pay", github: "peterberkenbosch/mollie_pay"
+gem "mollie_pay"
 ```
 
 Install MolliePay:

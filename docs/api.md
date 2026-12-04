@@ -7,9 +7,10 @@
 | `mollie_pay_customers` | `mollie_id`, `owner` (polymorphic) | Links your model to a Mollie customer |
 | `mollie_pay_mandates` | `mollie_id`, `status`, `method` | Stored payment methods (SEPA, card, etc.) |
 | `mollie_pay_subscriptions` | `mollie_id`, `status`, `amount`, `interval` | Recurring billing agreements |
-| `mollie_pay_payments` | `mollie_id`, `status`, `amount`, `sequence_type`, `mandate_id` | Individual payment records |
+| `mollie_pay_payments` | `mollie_id`, `status`, `amount`, `sequence_type`, `mandate_id`, `created_at_mollie` | Individual payment records |
 | `mollie_pay_refunds` | `mollie_id`, `status`, `amount` | Refunds against payments |
 | `mollie_pay_chargebacks` | `mollie_id`, `amount`, `reason` | Chargebacks against payments |
+| `mollie_pay_sales_invoices` | `mollie_id`, `status`, `amount`, `invoice_number` | Mollie Sales Invoices |
 
 Only fields needed for business logic and state queries are stored locally.
 Display data lives in Mollie and is fetched via `mollie_record`.
@@ -24,8 +25,9 @@ Owner (your model)
         │     └── Chargebacks (1:N)
         ├── Subscriptions (1:N)
         │     └── Payments (1:N, optional)
-        └── Mandates (1:N)
-              └── Payments (1:N, optional)
+        ├── Mandates (1:N)
+        │     └── Payments (1:N, optional)
+        └── Sales Invoices (1:N)
 ```
 
 ### Statuses
@@ -91,7 +93,7 @@ This is a live API call — don't use it in loops or list views.
 
 ## Amounts
 
-All amounts in MolliePay are exact **`BigDecimal`** (stored as text, never cents).
+All amounts in MolliePay are exact **`BigDecimal`** (stored in `decimal(15,4)` columns, never cents).
 
 ```ruby
 payment.amount          # => BigDecimal("25.00")
@@ -121,7 +123,7 @@ MolliePay.payment_method("creditcard", locale: "nl_NL")     # with locale
 A convenience method is available on Billable:
 
 ```ruby
-organization.mollie_payment_methods(amount: 2500, locale: "nl_NL")
+organization.mollie_payment_methods(amount: BigDecimal("25.00"), locale: "nl_NL")
 ```
 
 Both return Mollie SDK objects (`Mollie::Method`) with `id`, `description`,
@@ -278,10 +280,10 @@ Refunds (`mollie_refund`) apply only after capture.
 Change a customer's subscription amount and/or interval without canceling:
 
 ```ruby
-organization.mollie_swap_subscription(amount: 4999)                           # change amount only
-organization.mollie_swap_subscription(interval: "1 year")                     # change interval only
-organization.mollie_swap_subscription(amount: 4999, interval: "1 year")       # change both
-organization.mollie_swap_subscription(name: "addon", amount: 1999)            # named subscription
+organization.mollie_swap_subscription(amount: BigDecimal("49.99"))                     # change amount only
+organization.mollie_swap_subscription(interval: "1 year")                              # change interval only
+organization.mollie_swap_subscription(amount: BigDecimal("49.99"), interval: "1 year") # change both
+organization.mollie_swap_subscription(name: "addon", amount: BigDecimal("19.99"))      # named subscription
 ```
 
 This uses the Mollie Update Subscription API (`PATCH`) to modify the existing
@@ -340,11 +342,16 @@ once via `NotifyBillableJob`.
 
 | Error | Raised when |
 |---|---|
-| `MolliePay::ConfigurationError` | `api_key` or `host` is missing at boot, or no `redirect_url` is available |
+| `MolliePay::ConfigurationError` | `api_key` or `host` is missing at boot, `request_signing_key` is invalid, or no `redirect_url` is available |
+| `MolliePay::InvalidAmount` | An amount is non-finite, exceeds `MolliePay::MAX_AMOUNT`, or has more than four decimal places |
 | `MolliePay::MandateRequired` | `mollie_subscribe` is called without a valid mandate, or with a `mandate:` whose status is not `"valid"` |
+| `MolliePay::MandatePending` | `RefreshPendingMandateJob` exhausts retries while a mandate is still `pending` at Mollie |
 | `MolliePay::SubscriptionNotFound` | `mollie_cancel_subscription` or `mollie_swap_subscription` is called without an active or pending subscription |
 | `MolliePay::PaymentNotCancelable` | `mollie_cancel_payment` is called on a payment Mollie says is not cancelable |
 | `MolliePay::PaymentNotAuthorized` | `mollie_capture` or `mollie_release_authorization` is called on a payment whose live Mollie status is not `authorized` |
+| `MolliePay::InvalidSignature` | Next-gen webhook HMAC-SHA256 signature verification fails |
+| `MolliePay::InvoiceNotUpdatable` | `mollie_mark_invoice_paid` is called on a sales invoice that is not `issued` |
+| `MolliePay::StaleSyncError` | A concurrent writer updated a synced record mid-flight (retried automatically by sync jobs) |
 
 All inherit from `MolliePay::Error < StandardError`.
 
@@ -356,4 +363,5 @@ All inherit from `MolliePay::Error < StandardError`.
 | `host` | Yes | — | Your application's public URL (e.g. `https://yourapp.com`) |
 | `default_redirect_path` | No | — | Path where Mollie sends customers back after payment (e.g. `/payments/:id`) |
 | `currency` | No | `"EUR"` | ISO 4217 currency code for new payments/subscriptions |
+| `webhook_signing_secret` | No | — | HMAC-SHA256 secret (string or array of strings for rotation) for `/webhook_events`. When unset, `/webhook_events` answers `404`; see [webhooks](webhooks.md) |
 | `request_signing_key` | No | — | Ed25519 private key that signs every request to Mollie, as PEM or as its single line of base64. Required once a public key is registered on the API key; see [request signing](request-signing.md) |

@@ -1,5 +1,8 @@
 # MolliePay
 
+[![Gem Version](https://img.shields.io/gem/v/mollie_pay)](https://rubygems.org/gems/mollie_pay)
+[![CI](https://github.com/peterberkenbosch/mollie_pay/actions/workflows/ci.yml/badge.svg)](https://github.com/peterberkenbosch/mollie_pay/actions/workflows/ci.yml)
+
 A mountable Rails engine for Mollie payments in SaaS applications. Handles
 customers, mandates, subscriptions, one-off payments, refunds, chargebacks
 and webhooks. You write the business logic; MolliePay handles the Mollie
@@ -18,6 +21,13 @@ Rails 8.1+, Mollie-native.
 
 ## Installation
 
+```sh
+bundle add mollie_pay
+bin/rails generate mollie_pay:install
+```
+
+Or add it to your `Gemfile`:
+
 ```ruby
 gem "mollie_pay"
 ```
@@ -26,6 +36,15 @@ gem "mollie_pay"
 bundle install
 bin/rails generate mollie_pay:install
 ```
+
+### Upgrading
+
+```sh
+bundle update mollie_pay
+bin/rails mollie_pay:install:migrations db:migrate
+```
+
+Check the [Changelog](https://github.com/peterberkenbosch/mollie_pay/blob/master/CHANGELOG.md) for migration notes and breaking changes before deploying.
 
 Mount the engine in `config/routes.rb`:
 
@@ -412,7 +431,9 @@ See [docs/testing.md](docs/testing.md) for the full helper reference.
 - [Request signing](docs/request-signing.md) — generating the key pair, storing the private key, verifying, rotating
 - [Mandates](docs/mandates.md) — SEPA DD mandate consent, compliance, web signature collection
 - [Testing](docs/testing.md) — stub helpers and WebMock helpers
+- [Changelog](https://github.com/peterberkenbosch/mollie_pay/blob/master/CHANGELOG.md) — release notes and migration guides
 - [Releasing](https://github.com/peterberkenbosch/mollie_pay/blob/master/docs/RELEASING.md) — release process
+- [RubyGems](https://rubygems.org/gems/mollie_pay) — published gem package
 
 ## Requirements
 

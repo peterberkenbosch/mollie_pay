@@ -15,7 +15,7 @@ creates a `directdebit` mandate.
 
 ```ruby
 payment = current_organization.mollie_pay_first(
-  amount: 100, description: "Activation fee"
+  amount: BigDecimal("1.00"), description: "Activation fee"
 )
 redirect_to payment.checkout_url
 ```
@@ -35,7 +35,7 @@ via SEPA Direct Debit on the mandate.
 
 ```ruby
 payment = current_organization.mollie_pay_first(
-  amount: 100, description: "Activation fee", method: "paybybank"
+  amount: BigDecimal("1.00"), description: "Activation fee", method: "paybybank"
 )
 redirect_to payment.checkout_url
 ```
