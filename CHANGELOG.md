@@ -17,6 +17,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `MolliePay::Refund::CANCELABLE_STATUSES`, `MolliePay::Refund.canceled`,
   `MolliePay::Refund#canceled?`, `MolliePay::RefundNotCancelable`, and the
   `stub_mollie_refund_cancel` test helper.
+- Read-only global list operations on `MolliePay`: `MolliePay.payments`,
+  `MolliePay.refunds`, `MolliePay.chargebacks`, and `MolliePay.subscriptions`,
+  forwarding keyword query options (compacting `nil` values and rejecting SDK
+  `api_endpoint:`/`api_key:` overrides) and returning `Mollie::List` objects.
 
 ## [0.10.0] - 2026-12-04
 

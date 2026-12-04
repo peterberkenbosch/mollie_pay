@@ -238,6 +238,20 @@ MolliePay.payment_methods(amount: BigDecimal("10.00")) # filtered by amount
 MolliePay.payment_method("ideal")                # single method details
 ```
 
+### Listing resources
+
+Read-only account-wide live queries for admin and reconciliation use (for
+tenant-facing views, use `Billable` associations instead). See
+[docs/api.md](docs/api.md#listing-resources) for per-endpoint options and
+cursor pagination.
+
+```ruby
+MolliePay.payments(limit: 25, sort: "desc")
+MolliePay.refunds(limit: 25, embed: "payment")
+MolliePay.chargebacks(limit: 25, embed: "payment")
+MolliePay.subscriptions(limit: 25)
+```
+
 ### Sales Invoices (beta)
 
 Create, retrieve, and manage sales invoices through Mollie's Sales Invoices API.
