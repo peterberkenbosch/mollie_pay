@@ -4,6 +4,7 @@ module MolliePay
   class MandatePending       < Error; end
   class SubscriptionNotFound < Error; end
   class PaymentNotCancelable < Error; end
+  class RefundNotCancelable  < Error; end
   class PaymentNotAuthorized < Error; end
   class InvalidSignature     < Error; end
   class InvoiceNotUpdatable  < Error; end

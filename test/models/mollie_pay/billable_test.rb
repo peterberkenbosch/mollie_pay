@@ -2000,6 +2000,308 @@ module MolliePay
       assert_not get_called
     end
 
+    test "mollie_cancel_refund cancels queued and pending refunds through the payment refund endpoint without holding a transaction" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+
+      %w[ queued pending ].each do |live_status|
+        refund.update_columns(status: live_status, refunded_at: nil)
+        baseline_transactions = ActiveRecord::Base.connection.open_transactions
+        observed_transactions = []
+
+        stub_request(:get, url).to_return do
+          observed_transactions << ActiveRecord::Base.connection.open_transactions
+          {
+            status:  200,
+            body:    mollie_fixture("refund", id: refund.mollie_id, payment_id: payment_mollie_id, status: live_status),
+            headers: { "Content-Type" => "application/hal+json" }
+          }
+        end
+        stub_request(:delete, url).to_return do
+          observed_transactions << ActiveRecord::Base.connection.open_transactions
+          { status: 204, body: "", headers: {} }
+        end
+
+        result = @org.mollie_cancel_refund(refund)
+
+        assert_same refund, result
+        assert_equal "canceled", result.status
+        assert result.canceled?
+        assert_equal "canceled", refund.reload.status
+        assert_requested :get, url, times: 1
+        assert_requested :delete, url, times: 1
+        assert_equal [ baseline_transactions, baseline_transactions ], observed_transactions
+      ensure
+        WebMock.reset!
+      end
+    end
+
+    test "mollie_cancel_refund converges idempotently when live Mollie status is already canceled" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+
+      stub_request(:get, url).to_return(
+        status:  200,
+        body:    mollie_fixture("refund", id: refund.mollie_id, payment_id: payment_mollie_id, status: "canceled"),
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+
+      result = @org.mollie_cancel_refund(refund)
+
+      assert_same refund, result
+      assert_equal "canceled", result.status
+      assert_equal "canceled", refund.reload.status
+      assert_requested :get, url, times: 1
+      assert_not_requested :delete, url
+    end
+
+    test "mollie_cancel_refund converges to canceled without DELETE when GET returns 404 and parent payment exists" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      refund_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+      payment_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}"
+      baseline_transactions = ActiveRecord::Base.connection.open_transactions
+      observed_transactions = []
+
+      stub_request(:get, refund_url).to_return do
+        observed_transactions << ActiveRecord::Base.connection.open_transactions
+        {
+          status:  404,
+          body:    { status: 404, title: "Not Found", detail: "No refund exists with token #{refund.mollie_id}" }.to_json,
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+      stub_request(:get, payment_url).to_return do
+        observed_transactions << ActiveRecord::Base.connection.open_transactions
+        {
+          status:  200,
+          body:    mollie_fixture("payment", id: payment_mollie_id, status: "paid"),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      result = @org.mollie_cancel_refund(refund)
+
+      assert_same refund, result
+      assert_equal "canceled", result.status
+      assert result.canceled?
+      assert_equal "canceled", refund.reload.status
+      assert_requested :get, refund_url, times: 1
+      assert_requested :get, payment_url, times: 1
+      assert_not_requested :delete, refund_url
+      assert_equal [ baseline_transactions, baseline_transactions ], observed_transactions
+    end
+
+    test "mollie_cancel_refund re-raises original GET 404 without changing local status when parent payment also returns 404" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      refund_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+      payment_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}"
+
+      stub_request(:get, refund_url).to_return(
+        status:  404,
+        body:    { status: 404, title: "Not Found", detail: "No refund exists with token #{refund.mollie_id}" }.to_json,
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+      stub_request(:get, payment_url).to_return(
+        status:  404,
+        body:    { status: 404, title: "Not Found", detail: "No payment exists with token #{payment_mollie_id}" }.to_json,
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+
+      error = assert_raises(Mollie::ResourceNotFoundError) do
+        @org.mollie_cancel_refund(refund)
+      end
+
+      assert_includes error.message, refund.mollie_id
+      assert_equal "queued", refund.reload.status
+      assert_requested :get, refund_url, times: 1
+      assert_requested :get, payment_url, times: 1
+      assert_not_requested :delete, refund_url
+    end
+
+    test "mollie_cancel_refund propagates non-404 errors from parent payment lookup after GET 404 without changing local status" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      refund_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+      payment_url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}"
+
+      stub_request(:get, refund_url).to_return(
+        status:  404,
+        body:    { status: 404, title: "Not Found", detail: "No refund exists with token #{refund.mollie_id}" }.to_json,
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+      stub_request(:get, payment_url).to_return(
+        status:  500,
+        body:    { status: 500, title: "Internal Server Error", detail: "Upstream error" }.to_json,
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+
+      error = assert_raises(Mollie::RequestError) do
+        @org.mollie_cancel_refund(refund)
+      end
+
+      assert_equal 500, error.status
+      assert_equal "queued", refund.reload.status
+      assert_requested :get, refund_url, times: 1
+      assert_requested :get, payment_url, times: 1
+      assert_not_requested :delete, refund_url
+    end
+
+    test "mollie_cancel_refund raises RefundNotCancelable without calling DELETE for non-cancelable live statuses" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+
+      %w[ processing refunded failed ].each do |live_status|
+        refund.update_columns(status: "queued", refunded_at: nil)
+
+        stub_request(:get, url).to_return(
+          status:  200,
+          body:    mollie_fixture("refund", id: refund.mollie_id, payment_id: payment_mollie_id, status: live_status),
+          headers: { "Content-Type" => "application/hal+json" }
+        )
+
+        error = assert_raises(MolliePay::RefundNotCancelable) do
+          @org.mollie_cancel_refund(refund)
+        end
+
+        assert_includes error.message, refund.mollie_id
+        assert_equal "queued", refund.reload.status
+        assert_requested :get, url, times: 1
+        assert_not_requested :delete, url
+      ensure
+        WebMock.reset!
+      end
+    end
+
+    test "mollie_cancel_refund rejects unauthorized, unsaved, nil, mutated-id, and blank-payment-id refunds before calling Mollie" do
+      other_org = Organization.create!(name: "Other Refund Org", email: "other-ref@org.nl")
+      other_customer = MolliePay::Customer.create!(mollie_id: "cst_other_ref", owner: other_org)
+      other_payment = MolliePay::Payment.create!(
+        customer: other_customer, mollie_id: "tr_other_ref",
+        status: "paid", amount: BigDecimal("50.00"), currency: "EUR", sequence_type: "oneoff", paid_at: Time.current
+      )
+      other_refund = MolliePay::Refund.create!(
+        payment: other_payment, mollie_id: "re_other_ref",
+        status: "queued", amount: BigDecimal("50.00"), currency: "EUR"
+      )
+
+      unsaved_refund = MolliePay::Refund.new(
+        payment: mollie_pay_payments(:acme_oneoff), mollie_id: "re_unsaved",
+        status: "queued", amount: BigDecimal("10.00"), currency: "EUR"
+      )
+
+      mutated_id_refund = MolliePay::Refund.find(other_refund.id)
+      mutated_id_refund.id = mollie_pay_refunds(:acme_refund).id
+
+      blank_payment = MolliePay::Payment.create!(
+        customer: mollie_pay_customers(:acme), mollie_id: nil,
+        status: "open", amount: BigDecimal("25.00"), currency: "EUR", sequence_type: "oneoff"
+      )
+      blank_payment_refund = MolliePay::Refund.create!(
+        payment: blank_payment, mollie_id: "re_blank_payment",
+        status: "queued", amount: BigDecimal("25.00"), currency: "EUR"
+      )
+
+      customerless_org = Organization.create!(name: "No Customer", email: "nocust@org.nl")
+
+      assert_raises(MolliePay::Error) { @org.mollie_cancel_refund(other_refund) }
+      assert_raises(MolliePay::Error) { @org.mollie_cancel_refund(unsaved_refund) }
+      assert_raises(MolliePay::Error) { @org.mollie_cancel_refund(nil) }
+      assert_raises(MolliePay::Error) { @org.mollie_cancel_refund(mutated_id_refund) }
+      assert_raises(MolliePay::Error) { @org.mollie_cancel_refund(blank_payment_refund) }
+      assert_raises(MolliePay::Error) { customerless_org.mollie_cancel_refund(mollie_pay_refunds(:acme_refund)) }
+      assert_not_requested :any, %r{#{MOLLIE_API_BASE}}
+    end
+
+    test "mollie_cancel_refund uses database-verified Mollie IDs even when in-memory refund attributes are tampered" do
+      refund = mollie_pay_refunds(:acme_refund)
+      db_refund_mollie_id = refund.mollie_id
+      db_payment_mollie_id = refund.payment.mollie_id
+      expected_url = "#{MOLLIE_API_BASE}/payments/#{db_payment_mollie_id}/refunds/#{db_refund_mollie_id}"
+
+      other_org = Organization.create!(name: "Tamper Target", email: "tamper@org.nl")
+      other_customer = MolliePay::Customer.create!(mollie_id: "cst_tamper", owner: other_org)
+      other_payment = MolliePay::Payment.create!(
+        customer: other_customer, mollie_id: "tr_tamper_target",
+        status: "paid", amount: BigDecimal("50.00"), currency: "EUR", sequence_type: "oneoff", paid_at: Time.current
+      )
+
+      refund.mollie_id = "re_tamper_target"
+      refund.payment_id = other_payment.id
+      refund.payment.mollie_id = "tr_tamper_override"
+
+      stub_request(:get, expected_url).to_return(
+        status:  200,
+        body:    mollie_fixture("refund", id: db_refund_mollie_id, payment_id: db_payment_mollie_id, status: "queued"),
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+      stub_request(:delete, expected_url).to_return(status: 204, body: "", headers: {})
+
+      result = @org.mollie_cancel_refund(refund)
+
+      assert_equal "canceled", result.status
+      assert_equal db_refund_mollie_id, result.mollie_id
+      assert_requested :get, expected_url, times: 1
+      assert_requested :delete, expected_url, times: 1
+    end
+
+    test "mollie_cancel_refund propagates 422 and 404 errors from DELETE without changing local status" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+
+      [
+        [ 422, "Unprocessable Entity", "The refund cannot be canceled", Mollie::RequestError ],
+        [ 404, "Not Found", "No refund exists with token #{refund.mollie_id}", Mollie::ResourceNotFoundError ]
+      ].each do |http_status, title, detail, error_class|
+        refund.update_columns(status: "queued", refunded_at: nil)
+
+        stub_request(:get, url).to_return(
+          status:  200,
+          body:    mollie_fixture("refund", id: refund.mollie_id, payment_id: payment_mollie_id, status: "queued"),
+          headers: { "Content-Type" => "application/hal+json" }
+        )
+        stub_request(:delete, url).to_return(
+          status:  http_status,
+          body:    { status: http_status, title: title, detail: detail }.to_json,
+          headers: { "Content-Type" => "application/hal+json" }
+        )
+
+        assert_raises(error_class) { @org.mollie_cancel_refund(refund) }
+        assert_equal "queued", refund.reload.status
+      ensure
+        WebMock.reset!
+      end
+    end
+
+    test "mollie_cancel_refund leaves a concurrently refunded row refunded when a webhook wins during DELETE" do
+      refund = mollie_pay_refunds(:acme_refund)
+      payment_mollie_id = refund.payment.mollie_id
+      url = "#{MOLLIE_API_BASE}/payments/#{payment_mollie_id}/refunds/#{refund.mollie_id}"
+      original_refunded_at = Time.current.change(usec: 0)
+
+      stub_request(:get, url).to_return(
+        status:  200,
+        body:    mollie_fixture("refund", id: refund.mollie_id, payment_id: payment_mollie_id, status: "queued"),
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+      stub_request(:delete, url).to_return do
+        MolliePay::Refund.where(id: refund.id).update_all(status: "refunded", refunded_at: original_refunded_at)
+        { status: 204, body: "", headers: {} }
+      end
+
+      result = @org.mollie_cancel_refund(refund)
+
+      assert_equal "refunded", result.status
+      assert_equal original_refunded_at, result.refunded_at
+      assert_equal "refunded", refund.reload.status
+      assert_equal original_refunded_at, refund.refunded_at
+    end
+
     private
 
       def create_foreign_authorized_payment(suffix)

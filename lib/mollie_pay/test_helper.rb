@@ -155,6 +155,27 @@ module MolliePay
       Mollie::Payment::Refund.stub(:create, response, &block)
     end
 
+    # Stub Mollie::Payment::Refund.get and Mollie::Payment::Refund.delete
+    # together. Note: both methods are overridden for the whole block.
+    #
+    #   stub_mollie_refund_cancel do
+    #     @user.mollie_cancel_refund(refund)
+    #     assert_equal "canceled", refund.reload.status
+    #   end
+    #
+    # Pass `status:` to test the not-cancelable guard:
+    #
+    #   stub_mollie_refund_cancel(status: "processing") do
+    #     assert_raises(MolliePay::RefundNotCancelable) { @user.mollie_cancel_refund(refund) }
+    #   end
+    #
+    def stub_mollie_refund_cancel(status: "queued", &block)
+      response = fake_mollie_refund(status: status)
+      Mollie::Payment::Refund.stub(:get, response) do
+        Mollie::Payment::Refund.stub(:delete, {}, &block)
+      end
+    end
+
     # Stub Mollie::Payment.get (returning an authorized payment) and
     # Mollie::Payment::Capture.create together. Note: Mollie::Payment.get is
     # overridden for the whole block.

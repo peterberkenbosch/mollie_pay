@@ -2,8 +2,9 @@ module MolliePay
   class Refund < ApplicationRecord
     include MolliePay::Syncable
 
-    STATUSES     = %w[ queued pending processing refunded failed canceled ].freeze
-    ALLOWED_FROM = {
+    STATUSES            = %w[ queued pending processing refunded failed canceled ].freeze
+    CANCELABLE_STATUSES = %w[ queued pending ].freeze
+    ALLOWED_FROM        = {
       "queued"     => [].freeze,
       "pending"    => %w[ queued ].freeze,
       "processing" => %w[ queued pending ].freeze,
@@ -22,6 +23,7 @@ module MolliePay
 
     scope :refunded,    -> { where(status: "refunded") }
     scope :processing,  -> { where(status: "processing") }
+    scope :canceled,    -> { where(status: "canceled") }
 
     def self.record_from_mollie(mr)
       payment = Payment.includes(customer: :owner).find_by!(mollie_id: mr.payment_id)
@@ -46,12 +48,24 @@ module MolliePay
       refund
     end
 
+    def mark_canceled!
+      conditional_sync_update!(
+        from_status: ALLOWED_FROM.fetch("canceled"),
+        attributes:  { status: "canceled" }
+      )
+      self
+    end
+
     def mollie_record
       Mollie::Payment::Refund.get(mollie_id, payment_id: payment.mollie_id)
     end
 
     def refunded?
       status == "refunded"
+    end
+
+    def canceled?
+      status == "canceled"
     end
 
     def mollie_amount

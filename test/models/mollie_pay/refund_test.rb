@@ -12,6 +12,65 @@ module MolliePay
       assert refund.refunded?
     end
 
+    test "canceled? reflects status" do
+      refund = mollie_pay_refunds(:acme_refund)
+      assert_not refund.canceled?
+
+      refund.status = "canceled"
+      assert refund.canceled?
+    end
+
+    test "canceled scope returns canceled refunds" do
+      refund = mollie_pay_refunds(:acme_refund)
+      assert_not_includes Refund.canceled, refund
+
+      refund.update!(status: "canceled")
+      assert_includes Refund.canceled, refund
+    end
+
+    test "CANCELABLE_STATUSES includes queued and pending only" do
+      assert_equal %w[ queued pending ], Refund::CANCELABLE_STATUSES
+    end
+
+    test "RefundNotCancelable inherits from MolliePay::Error" do
+      assert_operator MolliePay::RefundNotCancelable, :<, MolliePay::Error
+    end
+
+    test "mark_canceled! transitions queued, pending, and processing refunds to canceled and returns self" do
+      refund = mollie_pay_refunds(:acme_refund)
+
+      %w[ queued pending processing ].each do |initial_status|
+        refund.update_columns(status: initial_status, refunded_at: nil)
+
+        result = refund.mark_canceled!
+
+        assert_same refund, result
+        assert_equal "canceled", refund.status
+        assert_equal "canceled", refund.reload.status
+      end
+    end
+
+    test "mark_canceled! leaves refunded and failed refunds untouched" do
+      refund = mollie_pay_refunds(:acme_refund)
+      original_refunded_at = 1.day.ago.change(usec: 0)
+      refund.update_columns(status: "refunded", refunded_at: original_refunded_at)
+
+      result = refund.mark_canceled!
+
+      assert_same refund, result
+      assert_equal "refunded", refund.status
+      assert_equal original_refunded_at, refund.refunded_at
+      assert_equal "refunded", refund.reload.status
+
+      refund.update_columns(status: "failed", refunded_at: nil)
+
+      result = refund.mark_canceled!
+
+      assert_same refund, result
+      assert_equal "failed", refund.status
+      assert_equal "failed", refund.reload.status
+    end
+
     test "requires valid status" do
       refund = mollie_pay_refunds(:acme_refund)
       refund.status = "nonsense"

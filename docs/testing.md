@@ -97,11 +97,14 @@ All IDs default to random values (`tr_test<hex>`, etc.) when not specified.
 | `stub_mollie_subscription_cancel` | `Mollie::Customer::Subscription.cancel` | Returns nil |
 | `stub_mollie_subscription_update` | `Mollie::Customer::Subscription.update` | `status: "active"`, random ID |
 | `stub_mollie_refund_create` | `Mollie::Payment::Refund.create` | `status: "queued"`, random ID |
+| `stub_mollie_refund_cancel` | `Mollie::Payment::Refund.get` + `Mollie::Payment::Refund.delete` | `status: "queued"`; `status: "processing"` makes `mollie_cancel_refund` raise |
 | `stub_mollie_capture_create` | `Mollie::Payment.get` (authorized payment) + `Mollie::Payment::Capture.create` | Random `cpt_` ID; `status: "open"` makes `mollie_capture` raise |
 | `stub_mollie_payment_release_authorization` | `Mollie::Payment.get` (authorized payment whose `release_authorization` returns true) | `status: "paid"` makes `mollie_release_authorization` raise |
 
 `stub_mollie_capture_create` and `stub_mollie_payment_release_authorization`
-override `Mollie::Payment.get` for the whole block.
+override `Mollie::Payment.get` for the whole block; `stub_mollie_refund_cancel`
+overrides `Mollie::Payment::Refund.get` and `Mollie::Payment::Refund.delete`
+for the whole block.
 
 ## WebMock-based API stubs
 

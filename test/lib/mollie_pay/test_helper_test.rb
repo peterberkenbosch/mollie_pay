@@ -95,6 +95,31 @@ module MolliePay
       end
     end
 
+    test "stub_mollie_refund_cancel stubs refund cancellation" do
+      refund = mollie_pay_refunds(:acme_refund)
+
+      stub_mollie_refund_cancel do
+        @org.mollie_cancel_refund(refund)
+      end
+
+      assert_equal "canceled", refund.reload.status
+
+      refund.update_columns(status: "pending")
+      stub_mollie_refund_cancel(status: "pending") do
+        @org.mollie_cancel_refund(refund)
+      end
+
+      assert_equal "canceled", refund.reload.status
+    end
+
+    test "stub_mollie_refund_cancel accepts a non-cancelable status" do
+      refund = mollie_pay_refunds(:acme_refund)
+
+      stub_mollie_refund_cancel(status: "processing") do
+        assert_raises(MolliePay::RefundNotCancelable) { @org.mollie_cancel_refund(refund) }
+      end
+    end
+
     # ── WebMock-based API stubs ──────────────────────────────────────
 
     test "webmock_mollie_payment_create exercises full SDK pipeline" do

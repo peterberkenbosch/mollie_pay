@@ -227,6 +227,7 @@ current_organization.mollie_cancel_payment(payment)
 current_organization.mollie_update_payment(payment, description: "Updated")
 current_organization.mollie_refund(payment)              # full
 current_organization.mollie_refund(payment, amount: BigDecimal("5.00")) # partial
+current_organization.mollie_cancel_refund(refund)        # queued or pending refunds only
 ```
 
 ### Payment methods

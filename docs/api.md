@@ -56,6 +56,8 @@ MolliePay::Subscription.suspended
 
 MolliePay::Mandate.valid_status
 MolliePay::Refund.refunded
+MolliePay::Refund.processing
+MolliePay::Refund.canceled
 ```
 
 ## Through associations
@@ -348,6 +350,7 @@ once via `NotifyBillableJob`.
 | `MolliePay::MandatePending` | `RefreshPendingMandateJob` exhausts retries while a mandate is still `pending` at Mollie |
 | `MolliePay::SubscriptionNotFound` | `mollie_cancel_subscription` or `mollie_swap_subscription` is called without an active or pending subscription |
 | `MolliePay::PaymentNotCancelable` | `mollie_cancel_payment` is called on a payment Mollie says is not cancelable |
+| `MolliePay::RefundNotCancelable` | `mollie_cancel_refund` is called on a refund whose live Mollie status is not `queued`, `pending`, or `canceled` (i.e. `processing`, `refunded`, or `failed`) |
 | `MolliePay::PaymentNotAuthorized` | `mollie_capture` or `mollie_release_authorization` is called on a payment whose live Mollie status is not `authorized` |
 | `MolliePay::InvalidSignature` | Next-gen webhook HMAC-SHA256 signature verification fails |
 | `MolliePay::InvoiceNotUpdatable` | `mollie_mark_invoice_paid` is called on a sales invoice that is not `issued` |
