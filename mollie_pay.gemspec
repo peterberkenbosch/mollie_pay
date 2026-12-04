@@ -13,8 +13,9 @@ Gem::Specification.new do |spec|
   # UUIDv7 primary keys use SecureRandom.uuid_v7, added in Ruby 3.3 (engine-family charter).
   spec.required_ruby_version = ">= 3.3"
 
-  spec.metadata["homepage_uri"] = spec.homepage
   spec.metadata["source_code_uri"] = "https://github.com/peterberkenbosch/mollie_pay"
+  spec.metadata["changelog_uri"]   = "https://github.com/peterberkenbosch/mollie_pay/blob/master/CHANGELOG.md"
+  spec.metadata["bug_tracker_uri"] = "https://github.com/peterberkenbosch/mollie_pay/issues"
 
   # The guides the README links to. Plans, solutions and RELEASING.md stay out.
   spec.files = Dir.chdir(File.expand_path(__dir__)) do
