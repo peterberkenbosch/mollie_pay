@@ -2000,8 +2000,6 @@ module MolliePay
       assert_not get_called
     end
 
-    # === Refund cancellation ===
-
     test "mollie_cancel_refund cancels queued and pending refunds through the payment refund endpoint without holding a transaction" do
       refund = mollie_pay_refunds(:acme_refund)
       payment_mollie_id = refund.payment.mollie_id

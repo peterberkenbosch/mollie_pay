@@ -354,8 +354,8 @@ module MolliePay
         raise MolliePay::Error, "Refund does not belong to this customer"
       end
 
-      refund_mollie_id, payment_mollie_id = Refund.joins(:payment)
-        .where(id: refund.id, payment_id: mollie_payments.select(:id))
+      refund_mollie_id, payment_mollie_id = mollie_payments.joins(:refunds)
+        .where(mollie_pay_refunds: { id: refund.id })
         .pick(Refund.arel_table[:mollie_id], Payment.arel_table[:mollie_id])
 
       if refund_mollie_id.blank? || payment_mollie_id.blank?
