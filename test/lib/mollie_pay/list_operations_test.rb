@@ -72,12 +72,12 @@ class MolliePay::ListOperationsTest < ActiveSupport::TestCase
     end
   end
 
-  test "list wrappers omit nil options and do not mutate caller options hashes" do
+  test "list wrappers omit nil options, preserve false values, and do not mutate caller options hashes" do
     %i[ payments refunds chargebacks subscriptions ].each do |method_name|
       url = "#{MOLLIE_API_BASE}/#{method_name}"
-      caller_options = { from: nil, limit: 10 }
+      caller_options = { from: nil, limit: 10, testmode: false }
 
-      stub_request(:get, url).with(query: { "limit" => "10" }).to_return(
+      stub_request(:get, url).with(query: { "limit" => "10", "testmode" => "false" }).to_return(
         status:  200,
         body:    list_envelope(method_name.to_s, []).to_json,
         headers: { "Content-Type" => "application/hal+json" }
@@ -85,8 +85,8 @@ class MolliePay::ListOperationsTest < ActiveSupport::TestCase
 
       MolliePay.public_send(method_name, **caller_options)
 
-      assert_equal({ from: nil, limit: 10 }, caller_options)
-      assert_requested :get, url, query: { "limit" => "10" }, times: 1
+      assert_equal({ from: nil, limit: 10, testmode: false }, caller_options)
+      assert_requested :get, url, query: { "limit" => "10", "testmode" => "false" }, times: 1
     ensure
       WebMock.reset!
     end
@@ -97,8 +97,14 @@ class MolliePay::ListOperationsTest < ActiveSupport::TestCase
       [
         { api_endpoint: "https://attacker.example" },
         { api_endpoint: nil },
+        { "api_endpoint" => "https://attacker.example" },
+        { "api_endpoint" => nil },
         { api_key: "live_other_key" },
-        { api_key: nil }
+        { api_key: nil },
+        { "api_key" => "live_other_key" },
+        { "api_key" => nil },
+        ActiveSupport::HashWithIndifferentAccess.new("api_endpoint" => "https://attacker.example"),
+        ActiveSupport::HashWithIndifferentAccess.new("api_key" => "live_other_key")
       ].each do |forbidden_options|
         error = assert_raises(ArgumentError) do
           MolliePay.public_send(method_name, limit: 10, **forbidden_options)

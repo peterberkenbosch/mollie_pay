@@ -247,8 +247,8 @@ cursor pagination.
 
 ```ruby
 MolliePay.payments(limit: 25, sort: "desc")
-MolliePay.refunds(limit: 25, embed: "payment")
-MolliePay.chargebacks(limit: 25, embed: "payment")
+MolliePay.refunds(limit: 25)
+MolliePay.chargebacks(limit: 25)
 MolliePay.subscriptions(limit: 25)
 ```
 

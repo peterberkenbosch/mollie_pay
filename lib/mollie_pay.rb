@@ -84,7 +84,7 @@ module MolliePay
   # List refunds across the Mollie account. Read-only live API call — returns
   # a Mollie::List of Mollie::Refund objects without touching local records.
   #
-  #   MolliePay.refunds(limit: 25, embed: "payment")
+  #   MolliePay.refunds(limit: 25)
   #
   def self.refunds(**options)
     Mollie::Refund.all(list_options(options))
@@ -93,7 +93,7 @@ module MolliePay
   # List chargebacks across the Mollie account. Read-only live API call — returns
   # a Mollie::List of Mollie::Chargeback objects without touching local records.
   #
-  #   MolliePay.chargebacks(limit: 25, embed: "payment")
+  #   MolliePay.chargebacks(limit: 25)
   #
   def self.chargebacks(**options)
     Mollie::Chargeback.all(list_options(options))
@@ -189,7 +189,7 @@ module MolliePay
   end
 
   def self.list_options(options)
-    forbidden = FORBIDDEN_LIST_OPTIONS.select { |key| options.key?(key) }
+    forbidden = FORBIDDEN_LIST_OPTIONS.select { |key| options.key?(key) || options.key?(key.to_s) }
     if forbidden.any?
       raise ArgumentError, "Unsupported list option(s): #{forbidden.join(", ")}"
     else

@@ -125,6 +125,10 @@ MolliePay.subscriptions(limit: 25)
 - `profile_id:` and `testmode:` apply only to organization-level credentials
   (OAuth or organization access tokens). Omit them when using standard
   profile-bound `test_*` / `live_*` API keys.
+- When passing `embed: "payment"` to `refunds` or `chargebacks`, read the
+  embedded payment payload via `item.attributes.dig("_embedded", "payment")`.
+  In `mollie-api-ruby`, calling `refund.payment` or `chargeback.payment` ignores
+  `_embedded` and fires a separate `GET /v2/payments/:id` request per item.
 - `nil`-valued options are omitted before sending (so `from: params[:from]` is
   safe on the first page).
 - SDK transport overrides (`api_endpoint:`, `api_key:`) are rejected with
