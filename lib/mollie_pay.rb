@@ -11,6 +11,9 @@ module MolliePay
   PAYMENT_LINE_MONEY_FIELDS = %i[ unitPrice totalAmount vatAmount discountAmount ].freeze
   private_constant :PAYMENT_LINE_MONEY_FIELDS
 
+  FORBIDDEN_LIST_OPTIONS = %i[ api_endpoint api_key ].freeze
+  private_constant :FORBIDDEN_LIST_OPTIONS
+
   # Currencies Mollie expects without decimals ("1000", not "1000.00").
   ZERO_DECIMAL_CURRENCIES = %w[ ISK JPY ].freeze
 
@@ -67,6 +70,43 @@ module MolliePay
   #
   def self.payment_method(id, **options)
     Mollie::Method.get(id, options)
+  end
+
+  # List payments across the Mollie account. Read-only live API call — returns
+  # a Mollie::List of Mollie::Payment objects without touching local records.
+  #
+  #   MolliePay.payments(limit: 25, sort: "desc")
+  #
+  def self.payments(**options)
+    Mollie::Payment.all(list_options(options))
+  end
+
+  # List refunds across the Mollie account. Read-only live API call — returns
+  # a Mollie::List of Mollie::Refund objects without touching local records.
+  #
+  #   MolliePay.refunds(limit: 25)
+  #
+  def self.refunds(**options)
+    Mollie::Refund.all(list_options(options))
+  end
+
+  # List chargebacks across the Mollie account. Read-only live API call — returns
+  # a Mollie::List of Mollie::Chargeback objects without touching local records.
+  #
+  #   MolliePay.chargebacks(limit: 25)
+  #
+  def self.chargebacks(**options)
+    Mollie::Chargeback.all(list_options(options))
+  end
+
+  # List subscriptions across the Mollie account. Read-only live API call —
+  # returns a Mollie::List of Mollie::Subscription objects without touching
+  # local records.
+  #
+  #   MolliePay.subscriptions(limit: 25)
+  #
+  def self.subscriptions(**options)
+    Mollie::Subscription.all(list_options(options))
   end
 
   # Create a sales invoice on Mollie (beta).
@@ -147,6 +187,16 @@ module MolliePay
     params[:lines]           = lines.map { |line| build_payment_line(line) } if lines
     params
   end
+
+  def self.list_options(options)
+    forbidden = FORBIDDEN_LIST_OPTIONS.select { |key| options.key?(key) || options.key?(key.to_s) }
+    if forbidden.any?
+      raise ArgumentError, "Unsupported list option(s): #{forbidden.join(", ")}"
+    else
+      options.compact
+    end
+  end
+  private_class_method :list_options
 
   def self.build_payment_line(line)
     built = deep_camelize_keys(line)

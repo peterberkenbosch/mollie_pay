@@ -93,6 +93,67 @@ customer.mollie_record.locale
 
 This is a live API call — don't use it in loops or list views.
 
+## Listing resources
+
+List account-wide payments, refunds, chargebacks, and subscriptions directly
+from the Mollie API. These are live, read-only calls returning Mollie SDK
+`Mollie::List` objects — they do not create or update local database records.
+
+> **Admin and reconciliation use only:** Every method below returns records
+> across **all customers** on the Mollie account (including consumer PII, and
+> embedded payment details when `embed: "payment"` is used). Do not call these
+> in tenant-facing views — use `Billable` associations (`org.mollie_payments`,
+> `org.mollie_subscriptions`, etc.) instead. Always allowlist controller
+> parameters before forwarding them as keyword options.
+
+```ruby
+MolliePay.payments(limit: 25, sort: "desc")
+MolliePay.refunds(limit: 25, embed: "payment")
+MolliePay.chargebacks(limit: 25, embed: "payment")
+MolliePay.subscriptions(limit: 25)
+```
+
+### Supported query options
+
+| Method | Supported options |
+|---|---|
+| `MolliePay.payments` | `from:`, `limit:`, `sort:` (`"asc"` / `"desc"`) |
+| `MolliePay.refunds` | `from:`, `limit:`, `sort:`, `embed:` (`"payment"`) |
+| `MolliePay.chargebacks` | `from:`, `limit:`, `sort:`, `embed:` (`"payment"`) |
+| `MolliePay.subscriptions` | `from:`, `limit:` |
+
+- `profile_id:` and `testmode:` apply only to organization-level credentials
+  (OAuth or organization access tokens). Omit them when using standard
+  profile-bound `test_*` / `live_*` API keys.
+- When passing `embed: "payment"` to `refunds` or `chargebacks`, read the
+  embedded payment payload via `item.attributes.dig("_embedded", "payment")`.
+  In `mollie-api-ruby`, calling `refund.payment` or `chargeback.payment` ignores
+  `_embedded` and fires a separate `GET /v2/payments/:id` request per item.
+- `nil`-valued options are omitted before sending (so `from: params[:from]` is
+  safe on the first page).
+- SDK transport overrides (`api_endpoint:`, `api_key:`) are rejected with
+  `ArgumentError`.
+
+### Cursor pagination
+
+Check `page.links&.dig("next", "href").present?` before calling `page.next`:
+
+```ruby
+page = MolliePay.payments(limit: 50, sort: "desc")
+loop do
+  page.each { |payment| ... }
+  break unless page.links&.dig("next", "href").present?
+
+  page = page.next
+end
+```
+
+`Mollie::List` does not implement `#empty?`, so ActiveSupport's `#blank?` is
+always `false` and `#present?` is always `true` even when `size == 0`. Use
+`page.any?`, `page.size`, or `page.links&.dig("next", "href").present?`
+instead, and avoid calling `page.next` twice past the final page (which raises
+`NoMethodError` on the sentinel list).
+
 ## Amounts
 
 All amounts in MolliePay are exact **`BigDecimal`** (stored in `decimal(15,4)` columns, never cents).
