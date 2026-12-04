@@ -53,7 +53,7 @@ Add a new section at the top following [Keep a Changelog](https://keepachangelog
 
 ```markdown
 ### Migration Required
-- Run `rails mollie_pay:install:migrations && rails db:migrate` for the new index on `mollie_pay_subscriptions.name`
+- Run `bin/rails mollie_pay:install:migrations db:migrate` for the new index on `mollie_pay_subscriptions.name`
 ```
 
 ### 2. Bump Version
@@ -120,29 +120,36 @@ Example release body:
   `mollie_subscribed?`, and `mollie_subscription` (default: `"default"`)
 
 ### Migration Required
-- Run `rails mollie_pay:install:migrations && rails db:migrate` for the
+- Run `bin/rails mollie_pay:install:migrations db:migrate` for the
   `name` column and partial unique index on subscriptions
 ```
 
 ### 7. Publish to RubyGems.org
 
-The gem is published to RubyGems.org. Build it from the tagged commit and push it:
+The gem is published to [RubyGems.org](https://rubygems.org/gems/mollie_pay). Build it from the tagged commit, push it, and remove the local `.gem` file:
 
 ```bash
 gem build mollie_pay.gemspec
 gem push mollie_pay-X.Y.Z.gem
+rm mollie_pay-X.Y.Z.gem
 ```
 
 ## Post-Release
 
-1. Verify the GitHub release is public
-2. Test installation from the new tag: `gem 'mollie_pay', github: 'peterberkenbosch/mollie_pay', tag: 'vX.Y.Z'`
+1. Verify the GitHub release is public and the new version appears on [RubyGems.org](https://rubygems.org/gems/mollie_pay) (`gem search '^mollie_pay$' -r -a`)
+2. Test installation from RubyGems: `gem "mollie_pay", "~> X.Y"`
 3. Update any deployment documentation referencing the new version
 
 ## Version History
 
 | Version | Date | Key Changes |
 |---------|------|-------------|
+| v0.10.0 | 2026-12-04 | First RubyGems.org release; request signing, async `NotifyBillableJob` hooks, `Syncable` stale-response protection, `SalesInvoice` next-gen webhook sync, `Payment#mandate` + `mollie_subscribe(mandate:)`, `Payment#created_at_mollie`, zero-amount first payments, scheduled `SyncSubscriptionsJob` |
+| v0.9.0 | 2026-11-19 | Billink (BNPL) manual capture & release authorization, Pay by Bank first payments |
+| v0.8.0 | 2026-11-19 | `decimal(15,4)` money columns (ADR 006), half-up `MolliePay.mollie_amount` rounding |
+| v0.7.0 | 2026-07-14 | UUIDv7 string primary keys, Ruby 3.3+ requirement |
+| v0.6.0 | 2026-07-13 | `BigDecimal` amounts across public API and storage |
+| v0.5.0 | 2026-03-27 | Sales Invoices API, mandate create/revoke, customer GDPR delete, next-gen webhooks |
 | v0.4.0 | 2026-03-17 | Drop WebhookEvent, 37signals-style webhook simplification |
 | v0.3.0 | 2026-03-17 | Named subscriptions support |
 | v0.2.0 | 2026-03-17 | Through associations, idempotency guards, metadata |

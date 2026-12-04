@@ -21,7 +21,7 @@ Each helper stubs a Mollie API call and runs your block:
 class OrganizationTest < ActiveSupport::TestCase
   test "one-off payment" do
     stub_mollie_payment_create do
-      payment = @org.mollie_pay_once(amount: 5000, description: "Test")
+      payment = @org.mollie_pay_once(amount: BigDecimal("50.00"), description: "Test")
       assert_equal "open", payment.status
       assert payment.checkout_url.present?
     end
@@ -29,7 +29,7 @@ class OrganizationTest < ActiveSupport::TestCase
 
   test "first payment with new customer" do
     stub_mollie_customer_and_payment_create do
-      payment = new_org.mollie_pay_first(amount: 1000, description: "Setup")
+      payment = new_org.mollie_pay_first(amount: BigDecimal("10.00"), description: "Setup")
       assert new_org.reload.mollie_customer.present?
     end
   end
@@ -37,7 +37,7 @@ class OrganizationTest < ActiveSupport::TestCase
   test "subscribe" do
     stub_mollie_subscription_create do
       subscription = @org.mollie_subscribe(
-        amount: 2500, interval: "1 month", description: "Monthly"
+        amount: BigDecimal("25.00"), interval: "1 month", description: "Monthly"
       )
       assert_equal "active", subscription.status
     end
@@ -113,14 +113,14 @@ stub the actual HTTP endpoints with realistic Mollie API v2 HAL+JSON responses.
 class OrganizationIntegrationTest < ActiveSupport::TestCase
   test "payment creation through full SDK pipeline" do
     webmock_mollie_payment_create do
-      payment = @org.mollie_pay_once(amount: 5000, description: "Test")
+      payment = @org.mollie_pay_once(amount: BigDecimal("50.00"), description: "Test")
       assert_equal "tr_test1234AB", payment.mollie_id
     end
   end
 
   test "subscription" do
     webmock_mollie_subscription_create do
-      subscription = @org.mollie_subscribe(amount: 2500, interval: "1 month", description: "Monthly")
+      subscription = @org.mollie_subscribe(amount: BigDecimal("25.00"), interval: "1 month", description: "Monthly")
       assert_equal "sub_test1234AB", subscription.mollie_id
     end
   end
