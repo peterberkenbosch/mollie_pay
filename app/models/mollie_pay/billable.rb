@@ -234,6 +234,20 @@ module MolliePay
       )
     end
 
+    def mollie_cancel_refund(refund)
+      refund_mollie_id, payment_mollie_id = verify_refund_ownership!(refund)
+
+      mollie_refund = Mollie::Payment::Refund.get(refund_mollie_id, payment_id: payment_mollie_id)
+      if mollie_refund.status == "canceled"
+        refund.mark_canceled!
+      elsif Refund::CANCELABLE_STATUSES.include?(mollie_refund.status)
+        Mollie::Payment::Refund.delete(refund_mollie_id, payment_id: payment_mollie_id)
+        refund.mark_canceled!
+      else
+        raise MolliePay::RefundNotCancelable, "Refund #{refund_mollie_id} is not cancelable (status: #{mollie_refund.status})"
+      end
+    end
+
     # === State queries ===
 
     def mollie_subscribed?(name: "default")
@@ -333,6 +347,22 @@ module MolliePay
 
     def verify_payment_ownership!(payment)
       raise MolliePay::Error, "Payment does not belong to this customer" unless mollie_payments.exists?(id: payment.id)
+    end
+
+    def verify_refund_ownership!(refund)
+      unless refund.is_a?(Refund) && refund.persisted? && !refund.id_changed?
+        raise MolliePay::Error, "Refund does not belong to this customer"
+      end
+
+      refund_mollie_id, payment_mollie_id = Refund.joins(:payment)
+        .where(id: refund.id, payment_id: mollie_payments.select(:id))
+        .pick(Refund.arel_table[:mollie_id], Payment.arel_table[:mollie_id])
+
+      if refund_mollie_id.blank? || payment_mollie_id.blank?
+        raise MolliePay::Error, "Refund does not belong to this customer"
+      else
+        [ refund_mollie_id, payment_mollie_id ]
+      end
     end
 
     # Fetches the live payment so a delayed webhook cannot allow or block the
