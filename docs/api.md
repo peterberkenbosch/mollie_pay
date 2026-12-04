@@ -343,7 +343,7 @@ once via `NotifyBillableJob`.
 | Error | Raised when |
 |---|---|
 | `MolliePay::ConfigurationError` | `api_key` or `host` is missing at boot, `request_signing_key` is invalid, or no `redirect_url` is available |
-| `MolliePay::InvalidAmount` | An amount is non-finite, exceeds `MolliePay::MAX_AMOUNT`, or has more than four decimal places |
+| `MolliePay::InvalidAmount` | `MolliePay.mollie_amount` (including `payment_methods`, `mollie_subscribe`, `mollie_swap_subscription`, `mollie_capture`, `mollie_refund`, and payment/invoice line items) receives a non-finite amount, an amount above `MolliePay::MAX_AMOUNT`, or more than four decimal places. Note: `mollie_pay_once` and `mollie_pay_first` call `payment.validate!` before converting the top-level `amount`, so an invalid payment `amount` raises `ActiveRecord::RecordInvalid` instead |
 | `MolliePay::MandateRequired` | `mollie_subscribe` is called without a valid mandate, or with a `mandate:` whose status is not `"valid"` |
 | `MolliePay::MandatePending` | `RefreshPendingMandateJob` exhausts retries while a mandate is still `pending` at Mollie |
 | `MolliePay::SubscriptionNotFound` | `mollie_cancel_subscription` or `mollie_swap_subscription` is called without an active or pending subscription |

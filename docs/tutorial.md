@@ -404,7 +404,7 @@ end
             class: "block text-sm font-medium text-gray-700 mb-1" %>
       <%= form.number_field :amount, value: 10.00, min: 1, step: 0.01,
             class: "w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500" %>
-      <p class="text-xs text-gray-500 mt-1">e.g. 1000 = €10.00</p>
+      <p class="text-xs text-gray-500 mt-1">e.g. 10.00 = €10.00</p>
     </div>
 
     <div>
@@ -949,7 +949,7 @@ bin/dev
 
 2. **Make a one-off payment:**
    - Click "Make a payment" on the dashboard
-   - Enter an amount (e.g., 1000 for €10.00) and a description
+   - Enter an amount (e.g., 10.00 for €10.00) and a description
    - Click "Pay with Mollie"
    - You'll be redirected to Mollie's **test checkout** page
    - Select a payment method and status (click "Paid")
@@ -1092,7 +1092,7 @@ class SubscriptionSetupsController < ApplicationController
 
     # Credit card: charge full amount as first payment
     # Other methods: charge €0.01 to establish mandate
-    amount = method == "creditcard" ? plan[:amount] : 1
+    amount = method == "creditcard" ? plan[:amount] : BigDecimal("0.01")
 
     Current.user.update!(plan: params[:plan])
     payment = Current.user.mollie_pay_first(
