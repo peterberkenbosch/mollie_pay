@@ -381,7 +381,8 @@ All hooks: `on_mollie_payment_paid`, `on_mollie_payment_authorized`,
 `on_mollie_subscription_suspended`, `on_mollie_subscription_completed`,
 `on_mollie_mandate_created`, `on_mollie_refund_processed`,
 `on_mollie_chargeback_received`, `on_mollie_chargeback_reversed`,
-`on_mollie_subscription_swapped`.
+`on_mollie_subscription_swapped`, `on_mollie_sales_invoice_issued`,
+`on_mollie_sales_invoice_paid`.
 
 ## Testing
 

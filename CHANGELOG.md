@@ -5,16 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Changed
-- Chargeback reconciliation triggered by `Payment.record_from_mollie` now runs
-  asynchronously in `MolliePay::SyncChargebacksJob` (polynomial backoff, 5
-  attempts) so transient Mollie API errors on the chargebacks endpoint retry
-  independently instead of being skipped when payment state has already
-  converged.
-- `MolliePay::Payment` and `mollie_pay_first` now accept a zero amount
-  (`BigDecimal("0")`) for `"first"` payments so hosts can establish credit card
-  and PayPal mandates without charging a fee. One-off and recurring payments
-  still require an amount greater than zero.
+## [0.10.0] - 2026-12-04
 
 ### Added
 - Scheduled subscription syncing for status changes Mollie stops sending
@@ -32,8 +23,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   record the local mandate linked to each synced payment (both newly fetched
   first-payment mandates and already-stored mandates on recurring payments),
   persisted before `on_mollie_mandate_created` and `on_mollie_first_payment_paid`
-  hooks are enqueued. Upgrading requires installing and running the new
-  migration: `bin/rails mollie_pay:install:migrations db:migrate`.
+  hooks are enqueued.
 - `Billable#mollie_subscribe` now accepts an optional `mandate:` keyword
   (`MolliePay::Mandate`), verified against customer ownership and database
   `"valid"` status and sent to Mollie as `mandateId`, so re-authorizing
@@ -42,9 +32,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `MolliePay::Payment#created_at_mollie` stores Mollie's `createdAt` timestamp
   (populated once from `mp.created_at` in `Payment.record_from_mollie` and
   when creating checkout payments), so hosts can read when Mollie created a
-  recurring payment even when its webhook arrives late. Upgrading requires
-  installing and running the new migration:
-  `bin/rails mollie_pay:install:migrations db:migrate`.
+  recurring payment even when its webhook arrives late.
 - Next-gen `sales-invoice.*` webhook events update the local
   `MolliePay::SalesInvoice`: `ProcessWebhookEventJob` fetches the invoice from
   Mollie and records it, so `on_mollie_sales_invoice_issued` and
@@ -62,8 +50,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `verify` asks Mollie whether it enforces signing for the API key and accepts
   the app's signature. `docs/request-signing.md` says where to keep the private
   key and how to rotate it.
+- The gem package now ships the six user guides linked from the README
+  (`docs/api.md`, `docs/mandates.md`, `docs/request-signing.md`,
+  `docs/testing.md`, `docs/tutorial.md`, and `docs/webhooks.md`).
+
+### Changed
+- **Breaking:** without `webhook_signing_secret`, `POST /webhook_events` answers
+  `404` and queues nothing. Before, it accepted unsigned events from anyone and
+  stored them in the job queue. Hosts that receive next-gen webhook events need
+  to set the secret; hosts that use only classic webhooks need do nothing.
+- **Breaking:** hooks run asynchronously and at least once, in their own job,
+  instead of inside the call that saved the change. That covers every
+  webhook-triggered hook, and also `on_mollie_mandate_created` from
+  `mollie_create_mandate` and `on_mollie_sales_invoice_issued` from
+  `mollie_create_sales_invoice`. Only `mollie_swap_subscription` and
+  `mollie_mark_invoice_paid` still call their hook inline. Hooks are no longer
+  guaranteed to run in a fixed order, for example `on_mollie_mandate_created`
+  before `on_mollie_first_payment_paid`. Tests that assert a hook was called
+  need to perform enqueued jobs or assert that `MolliePay::NotifyBillableJob`
+  was enqueued.
+- Chargeback reconciliation triggered by `Payment.record_from_mollie` now runs
+  asynchronously in `MolliePay::SyncChargebacksJob` (polynomial backoff, 5
+  attempts) so transient Mollie API errors on the chargebacks endpoint retry
+  independently instead of being skipped when payment state has already
+  converged.
+- `MolliePay::Payment` and `mollie_pay_first` now accept a zero amount
+  (`BigDecimal("0")`) for `"first"` payments so hosts can establish credit card
+  and PayPal mandates without charging a fee. One-off and recurring payments
+  still require an amount greater than zero.
+- `mollie_cancel_subscription` returns the canceled subscription instead of
+  `true`, like `mollie_subscribe` and `mollie_swap_subscription` return theirs.
+- The README, tutorial and `docs/mandates.md` subscribe from
+  `on_mollie_mandate_created` instead of `on_mollie_first_payment_paid`, which
+  can run while the mandate is still pending.
 
 ### Fixed
+- `MolliePay.mollie_amount` normalizes negative zero (e.g. `BigDecimal("-0.0")`
+  or small negative amounts that round half-up to zero) to `"0.00"` (or `"0"`
+  for zero-decimal currencies) instead of emitting `"-0.00"` or `"-0"` to
+  Mollie's API.
 - Out-of-order Mollie responses no longer move synced statuses backwards or fire
   duplicate transition hooks for payments, subscriptions, refunds, sales
   invoices, mandates, and chargebacks. `MolliePay::Syncable` enforces allowed
@@ -71,9 +96,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `UPDATE` with no database lock held across Mollie API calls, while
   `ProcessWebhookJob` and `ProcessWebhookEventJob` check an explicit
   `sync_version` counter on payments, subscriptions, and sales invoices and
-  re-fetch when another writer updates the row mid-flight. Upgrading requires
-  installing and running the new migration before deploying updated workers:
-  `bin/rails mollie_pay:install:migrations db:migrate`.
+  re-fetch when another writer updates the row mid-flight.
 - `SalesInvoice.record_from_mollie` keeps `issued_at` and `paid_at` once set,
   as `Payment` does. A response fetched before the invoice was paid but saved
   after it no longer clears `paid_at`.
@@ -135,26 +158,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   so a failed `on_mollie_first_payment_paid` left a paid customer without a
   subscription.
 
-### Changed
-- **Breaking:** without `webhook_signing_secret`, `POST /webhook_events` answers
-  `404` and queues nothing. Before, it accepted unsigned events from anyone and
-  stored them in the job queue. Hosts that receive next-gen webhook events need
-  to set the secret; hosts that use only classic webhooks need do nothing.
-- The README, tutorial and `docs/mandates.md` subscribe from
-  `on_mollie_mandate_created` instead of `on_mollie_first_payment_paid`, which
-  can run while the mandate is still pending.
-- **Breaking:** hooks run asynchronously and at least once, in their own job,
-  instead of inside the call that saved the change. That covers every
-  webhook-triggered hook, and also `on_mollie_mandate_created` from
-  `mollie_create_mandate` and `on_mollie_sales_invoice_issued` from
-  `mollie_create_sales_invoice`. Only `mollie_swap_subscription` and
-  `mollie_mark_invoice_paid` still call their hook inline. Hooks are no longer
-  guaranteed to run in a fixed order, for example `on_mollie_mandate_created`
-  before `on_mollie_first_payment_paid`. Tests that assert a hook was called
-  need to perform enqueued jobs or assert that `MolliePay::NotifyBillableJob`
-  was enqueued.
-- `mollie_cancel_subscription` returns the canceled subscription instead of
-  `true`, like `mollie_subscribe` and `mollie_swap_subscription` return theirs.
+### Migration Required
+- Run `bin/rails mollie_pay:install:migrations db:migrate` **before deploying
+  updated workers**. This release adds three migrations:
+  - `AddSyncVersionToMolliePayTables`: adds `sync_version` (`integer`, default
+    `0`, `null: false`) to `mollie_pay_payments`, `mollie_pay_subscriptions`,
+    and `mollie_pay_sales_invoices`.
+  - `AddCreatedAtMollieToMolliePayPayments`: adds `created_at_mollie`
+    (`datetime`) to `mollie_pay_payments`.
+  - `AddMandateToMolliePayPayments`: adds `mandate_id` (`string`, nullable,
+    foreign key to `mollie_pay_mandates` with `on_delete: :nullify`) to
+    `mollie_pay_payments`.
 
 ## [0.9.0] - 2026-11-19
 
