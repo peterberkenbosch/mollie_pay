@@ -272,11 +272,18 @@ module MolliePay
 
     # === Sales Invoices (beta) ===
 
-    def mollie_create_sales_invoice(lines:, status: "draft", recipient: nil, **options)
+    def mollie_create_sales_invoice(lines:, status: "draft", recipient: nil, idempotency_key: nil, **options)
+      resolved_key = MolliePay.resolve_idempotency_key(idempotency_key, options)
       customer = mollie_customer!
       resolved_recipient = recipient || build_sales_invoice_recipient
-      mollie_si = MolliePay.create_sales_invoice(status: status, recipient: resolved_recipient, lines: lines, **options)
-      SalesInvoice.record_from_mollie(mollie_si, customer)
+      mollie_si = MolliePay.create_sales_invoice(
+        status: status,
+        recipient: resolved_recipient,
+        lines: lines,
+        idempotency_key: resolved_key,
+        **options
+      )
+      SalesInvoice.record_created_from_mollie(mollie_si, customer)
     end
 
     def mollie_mark_invoice_paid(invoice, source: "manual")

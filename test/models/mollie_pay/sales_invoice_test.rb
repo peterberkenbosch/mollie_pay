@@ -775,6 +775,130 @@ module MolliePay
       assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_sales_invoice_issued, existing ]
     end
 
+    test "record_created_from_mollie inserts a new invoice and enqueues its hook once" do
+      customer = mollie_pay_customers(:acme)
+
+      issued_si = fake_mollie_si(
+        id: "invoice_created_issued",
+        status: "issued",
+        invoice_number: "INV-2026-1001",
+        amount_value: BigDecimal("107.69"),
+        amount_currency: "EUR",
+        issued_at: Time.current,
+        due_at: 30.days.from_now
+      )
+
+      issued_invoice = SalesInvoice.record_created_from_mollie(issued_si, customer)
+      assert issued_invoice.persisted?
+      assert_equal "issued", issued_invoice.status
+      assert_equal customer, issued_invoice.customer
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_sales_invoice_issued, issued_invoice ]
+
+      clear_enqueued_jobs
+
+      paid_si = fake_mollie_si(
+        id: "invoice_created_paid",
+        status: "paid",
+        invoice_number: "INV-2026-1002",
+        amount_value: BigDecimal("50.00"),
+        amount_currency: "EUR",
+        paid_at: Time.current
+      )
+
+      paid_invoice = SalesInvoice.record_created_from_mollie(paid_si, customer)
+      assert paid_invoice.persisted?
+      assert_equal "paid", paid_invoice.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+      assert_enqueued_with job: NotifyBillableJob, args: [ customer.owner, :on_mollie_sales_invoice_paid, paid_invoice ]
+    end
+
+    test "record_created_from_mollie returns existing paid invoice unchanged on replayed issued response" do
+      customer = mollie_pay_customers(:acme)
+      paid_at = 1.hour.ago.change(usec: 0)
+      existing = mollie_pay_sales_invoices(:acme_issued)
+      existing.update!(status: "paid", paid_at: paid_at, sync_version: 2)
+
+      replayed_issued = fake_mollie_si(
+        id: existing.mollie_id,
+        status: "issued",
+        invoice_number: "INV-REPLAYED",
+        amount_value: BigDecimal("107.69"),
+        amount_currency: "EUR",
+        issued_at: Time.current,
+        paid_at: nil
+      )
+
+      result = nil
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        result = SalesInvoice.record_created_from_mollie(replayed_issued, customer)
+      end
+
+      assert_equal existing.id, result.id
+      assert_equal "paid", result.status
+      assert_equal paid_at, result.paid_at
+      assert_equal 2, result.sync_version
+      assert_equal "INV-0000001", result.invoice_number
+      assert_equal "paid", existing.reload.status
+      assert_equal paid_at, existing.paid_at
+      assert_equal 2, existing.sync_version
+    end
+
+    test "record_created_from_mollie keeps payment-reversed invoice unchanged on replayed paid response" do
+      customer = mollie_pay_customers(:acme)
+      existing = SalesInvoice.create!(
+        customer: customer,
+        mollie_id: "invoice_reversed_replay",
+        status: "payment-reversed",
+        invoice_number: "INV-REV-REPLAY",
+        paid_at: 2.hours.ago.change(usec: 0),
+        sync_version: 3
+      )
+
+      replayed_paid = fake_mollie_si(
+        id: existing.mollie_id,
+        status: "paid",
+        invoice_number: "INV-REV-REPLAY",
+        amount_value: BigDecimal("100.00"),
+        amount_currency: "EUR",
+        paid_at: Time.current
+      )
+
+      result = nil
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        result = SalesInvoice.record_created_from_mollie(replayed_paid, customer)
+      end
+
+      assert_equal existing.id, result.id
+      assert_equal "payment-reversed", result.status
+      assert_equal 3, result.sync_version
+      assert_equal "payment-reversed", existing.reload.status
+    end
+
+    test "record_created_from_mollie raises MolliePay::Error when invoice belongs to another customer" do
+      existing = mollie_pay_sales_invoices(:acme_issued)
+      original_customer_id = existing.customer_id
+
+      other_org = Organization.create!(name: "Other Invoice Org", email: "other-si@org.nl")
+      other_customer = Customer.create!(owner: other_org, mollie_id: "cst_other_si")
+
+      replayed = fake_mollie_si(
+        id: existing.mollie_id,
+        status: "issued",
+        invoice_number: existing.invoice_number,
+        amount_value: BigDecimal("107.69"),
+        amount_currency: "EUR"
+      )
+
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        assert_raises(MolliePay::Error) do
+          SalesInvoice.record_created_from_mollie(replayed, other_customer)
+        end
+      end
+
+      assert_equal original_customer_id, existing.reload.customer_id
+    end
+
     private
 
     def fake_mollie_si(id:, status:, invoice_number: nil, recipient_identifier: nil,

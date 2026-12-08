@@ -110,22 +110,41 @@ module MolliePay
   end
 
   # Create a sales invoice on Mollie (beta).
-  # Accepts snake_case Ruby hashes — keys are camelized before sending.
+  # Accepts snake_case Ruby hashes; keys are camelized before sending.
   # Line item unit_price accepts a BigDecimal and is converted to Mollie format.
+  #
+  # Pass an optional +idempotency_key:+ (non-blank String) to make retries safe
+  # after timeouts or crashes. When omitted or +nil+, a fresh +SecureRandom.uuid+
+  # is generated and sent in the +Idempotency-Key+ HTTP header (never in the
+  # JSON body). Passing a blank or non-String +idempotency_key:+, or a string
+  # key +"idempotency_key"+ in +**options+, raises +ArgumentError+ before any
+  # HTTP request is made.
+  #
+  # Derive keys from an immutable, tenant-scoped operation identifier (such as
+  # customer or billable ID plus payment or order ID) rather than hashing
+  # mutable fields or forwarding unscoped end-user headers, and pass stable
+  # snapshotted parameters on retry. Mollie caches idempotency keys across the
+  # API key for 1 hour (+POST /v2/sales-invoices+ sends no +customerId+).
+  # Mollie errors propagate as +Mollie::RequestError+: +400 Bad Request+ on
+  # parameter or endpoint mismatch, and +409 Conflict+ on concurrent in-flight
+  # duplicates (retryable with backoff, and also returned on sales-invoice
+  # parameter mismatches after +422+).
   #
   #   MolliePay.create_sales_invoice(
   #     status: "issued",
   #     recipient: { type: "consumer", given_name: "Jane", family_name: "Doe", email: "jane@example.com" },
-  #     lines: [{ description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") }],
-  #     email_details: { subject: "Your invoice", body: "Please pay" }
+  #     lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+  #     email_details: { subject: "Your invoice", body: "Please pay" },
+  #     idempotency_key: "sales-invoice-#{customer.id}-#{payment.id}"
   #   )
   #
-  def self.create_sales_invoice(status:, recipient:, lines:, **options)
+  def self.create_sales_invoice(status:, recipient:, lines:, idempotency_key: nil, **options)
+    resolved_key = resolve_idempotency_key(idempotency_key, options)
     params = deep_camelize_keys(options)
     params[:status] = status
     params[:recipient] = deep_camelize_keys(recipient)
     params[:lines] = lines.map { |line| build_sales_invoice_line(line) }
-    Mollie::SalesInvoice.create(params, idempotency_key: SecureRandom.uuid)
+    Mollie::SalesInvoice.create(params, idempotency_key: resolved_key)
   end
 
   # Get a single sales invoice by ID.
@@ -190,6 +209,20 @@ module MolliePay
     params[:shippingAddress] = deep_camelize_keys(shipping_address) if shipping_address
     params[:lines]           = lines.map { |line| build_payment_line(line) } if lines
     params
+  end
+
+  def self.resolve_idempotency_key(idempotency_key, options = {})
+    if options.key?("idempotency_key")
+      raise ArgumentError, "Pass idempotency_key as a symbol keyword argument, not a string key"
+    elsif idempotency_key.nil?
+      SecureRandom.uuid
+    elsif !idempotency_key.is_a?(String) || idempotency_key.blank?
+      raise ArgumentError, "idempotency_key must be a non-blank String"
+    elsif idempotency_key.match?(/[\x00-\x1F\x7F]/)
+      raise ArgumentError, "idempotency_key must not contain control characters"
+    else
+      idempotency_key
+    end
   end
 
   def self.list_options(options)
