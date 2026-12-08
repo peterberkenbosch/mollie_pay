@@ -1576,6 +1576,157 @@ module MolliePay
       assert_enqueued_with job: NotifyBillableJob, args: [ @org, :on_mollie_sales_invoice_issued, invoice ]
     end
 
+    test "mollie_create_sales_invoice forwards caller-supplied idempotency_key in header only and persists locally" do
+      url = "#{MOLLIE_API_BASE}/sales-invoices"
+      captured_request = nil
+      stub_request(:post, url).to_return do |request|
+        captured_request = request
+        {
+          status:  201,
+          body:    mollie_fixture("sales_invoice", id: "invoice_billable_idem1", status: "issued"),
+          headers: { "Content-Type" => "application/hal+json" }
+        }
+      end
+
+      invoice = @org.mollie_create_sales_invoice(
+        status: "issued",
+        lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+        idempotency_key: "sub-inv-tr_123"
+      )
+
+      assert_instance_of SalesInvoice, invoice
+      assert invoice.persisted?
+      assert_equal "invoice_billable_idem1", invoice.mollie_id
+      assert_equal @org.mollie_customer, invoice.customer
+      assert_equal "sub-inv-tr_123", captured_request.headers["Idempotency-Key"]
+      parsed_body = JSON.parse(captured_request.body)
+      refute parsed_body.key?("idempotencyKey")
+      refute parsed_body.key?("idempotency_key")
+      assert_requested :post, url, times: 1
+    ensure
+      WebMock.reset!
+    end
+
+    test "mollie_create_sales_invoice generates a UUIDv4 Idempotency-Key when omitted or nil" do
+      url = "#{MOLLIE_API_BASE}/sales-invoices"
+      uuid_v4 = /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
+
+      [ [ "invoice_billable_uuid1", {} ], [ "invoice_billable_uuid2", { idempotency_key: nil } ] ].each do |invoice_id, extra_args|
+        captured_request = nil
+        stub_request(:post, url).to_return do |request|
+          captured_request = request
+          {
+            status:  201,
+            body:    mollie_fixture("sales_invoice", id: invoice_id, status: "draft"),
+            headers: { "Content-Type" => "application/hal+json" }
+          }
+        end
+
+        @org.mollie_create_sales_invoice(
+          lines: [ { description: "Item", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("10.00") } ],
+          **extra_args
+        )
+
+        assert_match uuid_v4, captured_request.headers["Idempotency-Key"].to_s
+      ensure
+        WebMock.reset!
+      end
+    end
+
+    test "mollie_create_sales_invoice rejects invalid or string-keyed idempotency_key before creating a customer or calling Mollie" do
+      customerless_org = Organization.create!(name: "No Customer Invoice Org", email: "nocust-si@org.nl")
+      lines = [ { description: "Item", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("10.00") } ]
+
+      assert_no_difference -> { Customer.count } do
+        [
+          { idempotency_key: "" },
+          { idempotency_key: "   " },
+          { idempotency_key: false },
+          { idempotency_key: 123 },
+          { "idempotency_key" => "sub-inv-1" },
+          { "idempotency_key" => nil },
+          ActiveSupport::HashWithIndifferentAccess.new("idempotency_key" => "sub-inv-1")
+        ].each do |bad_args|
+          assert_raises(ArgumentError) do
+            customerless_org.mollie_create_sales_invoice(lines: lines, **bad_args)
+          end
+        end
+      end
+
+      assert_nil customerless_org.reload.mollie_customer
+      assert_not_requested :any, %r{\Ahttps?://}
+    end
+
+    test "mollie_create_sales_invoice retry returns existing paid invoice unchanged when Mollie replays issued response" do
+      url = "#{MOLLIE_API_BASE}/sales-invoices"
+      replayed_body = mollie_fixture("sales_invoice", id: "invoice_retry_paid", status: "issued")
+      stub_request(:post, url).to_return(
+        status:  201,
+        body:    replayed_body,
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+
+      first = @org.mollie_create_sales_invoice(
+        status: "issued",
+        lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+        idempotency_key: "sub-inv-retry-1"
+      )
+      assert_equal "issued", first.status
+      assert_enqueued_jobs 1, only: NotifyBillableJob
+
+      clear_enqueued_jobs
+      paid_at = 5.minutes.ago.change(usec: 0)
+      first.update!(status: "paid", paid_at: paid_at, sync_version: 2)
+
+      retried = nil
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        retried = @org.mollie_create_sales_invoice(
+          status: "issued",
+          lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+          idempotency_key: "sub-inv-retry-1"
+        )
+      end
+
+      assert_equal first.id, retried.id
+      assert_equal "paid", retried.status
+      assert_equal paid_at, retried.paid_at
+      assert_equal 2, retried.sync_version
+      assert_equal "paid", first.reload.status
+      assert_equal paid_at, first.paid_at
+      assert_requested :post, url, times: 2
+    ensure
+      WebMock.reset!
+    end
+
+    test "mollie_create_sales_invoice raises MolliePay::Error on cross-customer idempotent replay collision" do
+      existing = mollie_pay_sales_invoices(:acme_issued)
+      original_customer_id = existing.customer_id
+
+      other_org = Organization.create!(name: "Collision Org", email: "collision@org.nl")
+      Customer.create!(owner: other_org, mollie_id: "cst_collision")
+
+      url = "#{MOLLIE_API_BASE}/sales-invoices"
+      stub_request(:post, url).to_return(
+        status:  201,
+        body:    mollie_fixture("sales_invoice", id: existing.mollie_id, status: "issued"),
+        headers: { "Content-Type" => "application/hal+json" }
+      )
+
+      assert_no_enqueued_jobs only: NotifyBillableJob do
+        assert_raises(MolliePay::Error) do
+          other_org.mollie_create_sales_invoice(
+            status: "issued",
+            lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+            idempotency_key: "shared-collision-key"
+          )
+        end
+      end
+
+      assert_equal original_customer_id, existing.reload.customer_id
+    ensure
+      WebMock.reset!
+    end
+
     test "mollie_mark_invoice_paid updates Mollie and local record" do
       invoice = mollie_pay_sales_invoices(:acme_issued)
       assert invoice.issued?

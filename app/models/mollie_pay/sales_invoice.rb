@@ -41,26 +41,13 @@ module MolliePay
     scope :overdue, -> { where(status: STATUS_ISSUED).where("due_at < ?", Time.current) }
 
     def self.record_from_mollie(mollie_si, customer, expected_version: UNTRACKED)
-      invoice  = find_or_initialize_by(mollie_id: mollie_si.id)
-      amount   = mollie_si.total_amount ? mollie_value_to_decimal(mollie_si.total_amount) : nil
-      currency = mollie_si.total_amount&.currency
+      invoice = find_or_initialize_by(mollie_id: mollie_si.id)
 
       invoice, outcome = sync_from_mollie(
         invoice,
         target_status:          mollie_si.status,
-        attributes:             {
-          customer_id:          customer.id,
-          invoice_number:       mollie_si.invoice_number,
-          amount:               amount,
-          currency:             currency,
-          recipient_identifier: mollie_si.recipient_identifier,
-          memo:                 mollie_si.memo,
-          due_at:               mollie_si.due_at
-        },
-        coalesce_attributes:    {
-          issued_at: mollie_si.issued_at,
-          paid_at:   mollie_si.paid_at
-        },
+        attributes:             attributes_from_mollie(mollie_si, customer),
+        coalesce_attributes:    coalesce_attributes_from_mollie(mollie_si),
         association_attributes: { customer: customer },
         expected_version:       expected_version,
         transition_groups:      transition_groups_for(mollie_si.status)
@@ -68,6 +55,24 @@ module MolliePay
 
       notify_billable(invoice, customer, status: mollie_si.status) if %i[ inserted transitioned ].include?(outcome)
       invoice
+    end
+
+    def self.record_created_from_mollie(mollie_si, customer)
+      invoice = new(
+        attributes_from_mollie(mollie_si, customer)
+          .merge(coalesce_attributes_from_mollie(mollie_si).compact)
+          .merge(customer: customer, mollie_id: mollie_si.id, status: mollie_si.status)
+      )
+
+      saved_invoice, outcome = save_new_mollie_record(invoice)
+      if outcome == :inserted
+        notify_billable(saved_invoice, customer, status: mollie_si.status)
+        saved_invoice
+      elsif saved_invoice.customer_id == customer.id
+        saved_invoice
+      else
+        raise MolliePay::Error, "Sales invoice #{mollie_si.id} belongs to another customer"
+      end
     end
 
     def mollie_record
@@ -107,6 +112,25 @@ module MolliePay
       return if amount.nil? || currency.nil?
 
       MolliePay.mollie_amount(amount, currency: currency)
+    end
+
+    private_class_method def self.attributes_from_mollie(mollie_si, customer)
+      {
+        customer_id:          customer.id,
+        invoice_number:       mollie_si.invoice_number,
+        amount:               mollie_si.total_amount ? mollie_value_to_decimal(mollie_si.total_amount) : nil,
+        currency:             mollie_si.total_amount&.currency,
+        recipient_identifier: mollie_si.recipient_identifier,
+        memo:                 mollie_si.memo,
+        due_at:               mollie_si.due_at
+      }
+    end
+
+    private_class_method def self.coalesce_attributes_from_mollie(mollie_si)
+      {
+        issued_at: mollie_si.issued_at,
+        paid_at:   mollie_si.paid_at
+      }
     end
 
     private_class_method def self.transition_groups_for(status)
