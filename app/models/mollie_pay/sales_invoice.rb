@@ -143,6 +143,8 @@ module MolliePay
     end
 
     private_class_method def self.notify_billable(invoice, customer, status: invoice.status)
+      return unless status == STATUS_ISSUED || status == STATUS_PAID
+
       billable = customer.owner
 
       if status == STATUS_ISSUED
