@@ -136,9 +136,13 @@ module MolliePay
     Mollie::SalesInvoice.get(id)
   end
 
-  # List all sales invoices.
+  # List all sales invoices. Read-only live API call returning a Mollie::List
+  # of Mollie::SalesInvoice objects without touching local records. Mollie
+  # enforces a maximum limit of 100 on this endpoint (unlike other list
+  # endpoints that allow up to 250).
   #
   #   MolliePay.sales_invoices
+  #   MolliePay.sales_invoices(limit: 50)
   #
   def self.sales_invoices(**options)
     Mollie::SalesInvoice.all(options)

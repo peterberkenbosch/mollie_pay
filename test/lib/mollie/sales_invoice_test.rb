@@ -5,6 +5,10 @@ class Mollie::SalesInvoiceTest < ActiveSupport::TestCase
     assert_equal "sales-invoices", Mollie::SalesInvoice.resource_name
   end
 
+  test "embedded_resource_name returns invoices" do
+    assert_equal "invoices", Mollie::SalesInvoice.embedded_resource_name
+  end
+
   test "initializes from API response hash" do
     invoice = Mollie::SalesInvoice.new(api_response_hash)
 
@@ -112,7 +116,55 @@ class Mollie::SalesInvoiceTest < ActiveSupport::TestCase
     assert_respond_to Mollie::SalesInvoice, :delete
   end
 
+  test "all parses sales invoices from _embedded.invoices and paginates via next" do
+    url = "#{MOLLIE_API_BASE}/sales-invoices"
+    next_href = "#{url}?from=invoice_page2&limit=1"
+    page1_item = JSON.parse(mollie_fixture("sales_invoice", id: "invoice_page1"))
+    page2_item = JSON.parse(mollie_fixture("sales_invoice", id: "invoice_page2", status: "paid"))
+
+    stub_request(:get, url).with(query: { "limit" => "1" }).to_return(
+      status:  200,
+      body:    sales_invoice_list_envelope([ page1_item ], next_href: next_href).to_json,
+      headers: { "Content-Type" => "application/hal+json" }
+    )
+    stub_request(:get, url).with(query: { "from" => "invoice_page2", "limit" => "1" }).to_return(
+      status:  200,
+      body:    sales_invoice_list_envelope([ page2_item ], next_href: nil).to_json,
+      headers: { "Content-Type" => "application/hal+json" }
+    )
+
+    page1 = Mollie::SalesInvoice.all(limit: 1)
+
+    assert_instance_of Mollie::List, page1
+    assert_equal 1, page1.size
+    assert_instance_of Mollie::SalesInvoice, page1.first
+    assert_equal "invoice_page1", page1.first.id
+    assert_equal "issued", page1.first.status
+    assert_equal BigDecimal("107.69"), page1.first.total_amount.value
+
+    page2 = page1.next
+
+    assert_instance_of Mollie::List, page2
+    assert_equal 1, page2.size
+    assert_instance_of Mollie::SalesInvoice, page2.first
+    assert_equal "invoice_page2", page2.first.id
+    assert_equal "paid", page2.first.status
+  end
+
   private
+
+    def sales_invoice_list_envelope(items, next_href: nil)
+      {
+        "count" => items.size,
+        "_embedded" => { "invoices" => items },
+        "_links" => {
+          "self" => { "href" => "#{MOLLIE_API_BASE}/sales-invoices", "type" => "application/hal+json" },
+          "previous" => nil,
+          "next" => next_href ? { "href" => next_href, "type" => "application/hal+json" } : nil,
+          "documentation" => { "href" => "https://docs.mollie.com/reference/list-sales-invoices", "type" => "text/html" }
+        }
+      }
+    end
 
     def api_response_hash
       {

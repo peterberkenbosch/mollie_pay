@@ -111,15 +111,33 @@ class MolliePay::SalesInvoicesTest < ActiveSupport::TestCase
     assert_equal "invoice_abc123", called_with_id
   end
 
-  test "sales_invoices delegates to Mollie::SalesInvoice.all" do
-    called_with = nil
-    fake_all = ->(options) { called_with = options; [] }
+  test "sales_invoices fetches GET /v2/sales-invoices and parses _embedded.invoices" do
+    url = "#{MOLLIE_API_BASE}/sales-invoices"
+    item = JSON.parse(mollie_fixture("sales_invoice", id: "invoice_list1", status: "paid"))
+    body = {
+      "count" => 1,
+      "_embedded" => { "invoices" => [ item ] },
+      "_links" => {
+        "self" => { "href" => "#{url}?limit=10", "type" => "application/hal+json" },
+        "previous" => nil,
+        "next" => nil
+      }
+    }.to_json
 
-    Mollie::SalesInvoice.stub(:all, fake_all) do
-      MolliePay.sales_invoices(limit: 10)
-    end
+    stub_request(:get, url).with(query: { "limit" => "10" }).to_return(
+      status:  200,
+      body:    body,
+      headers: { "Content-Type" => "application/hal+json" }
+    )
 
-    assert_equal({ limit: 10 }, called_with)
+    result = MolliePay.sales_invoices(limit: 10)
+
+    assert_instance_of Mollie::List, result
+    assert_equal 1, result.size
+    assert_instance_of Mollie::SalesInvoice, result.first
+    assert_equal "invoice_list1", result.first.id
+    assert_equal "paid", result.first.status
+    assert_requested :get, url, query: { "limit" => "10" }, times: 1
   end
 
   test "update_sales_invoice delegates to Mollie::SalesInvoice.update" do
