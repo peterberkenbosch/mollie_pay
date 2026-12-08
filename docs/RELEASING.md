@@ -144,6 +144,7 @@ rm mollie_pay-X.Y.Z.gem
 
 | Version | Date | Key Changes |
 |---------|------|-------------|
+| v0.11.0 | 2026-12-08 | Refund cancellation (`mollie_cancel_refund`), global read-only list operations (`MolliePay.payments`, `refunds`, `chargebacks`, `subscriptions`), caller-supplied `idempotency_key:` and replay-safe persistence for sales invoice creation, fix `MolliePay.sales_invoices` HAL `_embedded.invoices` lookup |
 | v0.10.0 | 2026-12-04 | First RubyGems.org release; request signing, async `NotifyBillableJob` hooks, `Syncable` stale-response protection, `SalesInvoice` next-gen webhook sync, `Payment#mandate` + `mollie_subscribe(mandate:)`, `Payment#created_at_mollie`, zero-amount first payments, scheduled `SyncSubscriptionsJob` |
 | v0.9.0 | 2026-11-19 | Billink (BNPL) manual capture & release authorization, Pay by Bank first payments |
 | v0.8.0 | 2026-11-19 | `decimal(15,4)` money columns (ADR 006), half-up `MolliePay.mollie_amount` rounding |

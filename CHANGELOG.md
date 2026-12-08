@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
 ### Added
 - `Billable#mollie_cancel_refund(refund)` cancels a `queued` or `pending` refund
   via `DELETE /v2/payments/:payment_id/refunds/:refund_id` after verifying
@@ -25,11 +27,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `MolliePay.create_sales_invoice` and
   `MolliePay::Billable#mollie_create_sales_invoice` (defaulting to
   `SecureRandom.uuid` when omitted or `nil`, sent in the `Idempotency-Key`
-  header and never in the JSON body, and rejecting blank, non-String, or
-  string-keyed `"idempotency_key"` inputs with `ArgumentError` before any HTTP
-  call), along with insert-only `MolliePay::SalesInvoice.record_created_from_mollie`
-  replay protection that returns existing same-customer invoices unchanged and
-  raises `MolliePay::Error` on cross-customer collisions.
+  header and never in the JSON body, and rejecting blank, control-character,
+  non-String, or string-keyed `"idempotency_key"` inputs with `ArgumentError`
+  before any HTTP call), along with insert-only
+  `MolliePay::SalesInvoice.record_created_from_mollie` replay protection that
+  returns existing same-customer invoices unchanged and raises `MolliePay::Error`
+  on cross-customer collisions.
 
 ### Fixed
 - `MolliePay.sales_invoices` (`Mollie::SalesInvoice.all`) now returns sales
