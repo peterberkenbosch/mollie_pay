@@ -1641,6 +1641,9 @@ module MolliePay
         [
           { idempotency_key: "" },
           { idempotency_key: "   " },
+          { idempotency_key: "key\r\nX-Injected: 1" },
+          { idempotency_key: "key\nline2" },
+          { idempotency_key: "key\0nul" },
           { idempotency_key: false },
           { idempotency_key: 123 },
           { "idempotency_key" => "sub-inv-1" },

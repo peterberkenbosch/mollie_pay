@@ -218,6 +218,8 @@ module MolliePay
       SecureRandom.uuid
     elsif !idempotency_key.is_a?(String) || idempotency_key.blank?
       raise ArgumentError, "idempotency_key must be a non-blank String"
+    elsif idempotency_key.match?(/[\x00-\x1F\x7F]/)
+      raise ArgumentError, "idempotency_key must not contain control characters"
     else
       idempotency_key
     end

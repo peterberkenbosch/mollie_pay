@@ -180,8 +180,8 @@ class MolliePay::SalesInvoicesTest < ActiveSupport::TestCase
     end
   end
 
-  test "create_sales_invoice rejects blank or non-String idempotency_key before any HTTP request" do
-    [ "", "   ", false, 123, :sym ].each do |invalid_key|
+  test "create_sales_invoice rejects blank, control-character, or non-String idempotency_key before any HTTP request" do
+    [ "", "   ", "key\r\nX-Injected: 1", "key\nline2", "key\0nul", false, 123, :sym ].each do |invalid_key|
       assert_raises(ArgumentError) do
         MolliePay.create_sales_invoice(
           status: "draft",
