@@ -37,6 +37,10 @@ module Mollie
       "sales-invoices"
     end
 
+    def self.embedded_resource_name(_parent_id = nil)
+      "invoices"
+    end
+
     def draft?
       status == STATUS_DRAFT
     end

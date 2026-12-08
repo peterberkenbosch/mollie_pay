@@ -22,6 +22,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   forwarding keyword query options (compacting `nil` values and rejecting SDK
   `api_endpoint:`/`api_key:` overrides) and returning `Mollie::List` objects.
 
+### Fixed
+- `MolliePay.sales_invoices` (`Mollie::SalesInvoice.all`) now returns sales
+  invoices instead of an empty `Mollie::List`. `Mollie::SalesInvoice` overrides
+  `embedded_resource_name` to return `"invoices"`, matching Mollie's
+  `_embedded.invoices` HAL response key instead of falling back to
+  `Mollie::Base`'s aliased `"salesinvoices"`.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added
