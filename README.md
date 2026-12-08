@@ -285,6 +285,14 @@ invoice = current_organization.mollie_create_sales_invoice(
   memo: "Thank you for your business!"
 )
 
+# With a deterministic idempotency key for safe retries (for example inside a hook)
+invoice = current_organization.mollie_create_sales_invoice(
+  status: "paid",
+  recipient: snapshot_recipient,
+  lines: [ { description: "Pro plan", quantity: 1, vat_rate: "21.00", unit_price: BigDecimal("89.00") } ],
+  idempotency_key: "sales-invoice-#{current_organization.id}-#{payment.id}"
+)
+
 # Local records
 current_organization.mollie_sales_invoices          # ActiveRecord relation
 current_organization.mollie_sales_invoices.issued   # also .draft, .paid, .overdue
@@ -303,6 +311,29 @@ MolliePay.delete_sales_invoice("invoice_abc123")  # draft only
 Line item `unit_price` accepts a `BigDecimal` and is converted automatically.
 The Billable convenience method auto-populates the recipient from your model's
 `name` and `email` attributes.
+
+Both `mollie_create_sales_invoice` and `MolliePay.create_sales_invoice` accept
+an optional `idempotency_key:` keyword argument (defaulting to a generated
+`SecureRandom.uuid` when omitted or `nil`). The key is sent in the
+`Idempotency-Key` HTTP header and never in the JSON body; blank values,
+non-String values, and string-keyed `"idempotency_key"` options raise
+`ArgumentError` before any HTTP request is made. On retry,
+`mollie_create_sales_invoice` returns an already-persisted local invoice for
+the same customer unchanged (without regressing status or re-enqueuing hooks)
+and raises `MolliePay::Error` if the replayed invoice belongs to another
+customer.
+
+When supplying `idempotency_key:`, derive it from an immutable, tenant-scoped
+operation identifier (such as the billable or customer ID plus the payment or
+order ID) rather than hashing mutable fields or forwarding raw end-user
+headers, and pass stable snapshotted parameters on retry (including an explicit
+`recipient:` if billable attributes can change). Mollie caches idempotency keys
+across the API key for 1 hour (`POST /v2/sales-invoices` sends no `customerId`,
+and the local customer check only runs after the original row commits). Mollie
+errors propagate as `Mollie::RequestError`: `400 Bad Request` when reusing a
+key with different parameters or endpoint, and `409 Conflict` for concurrent
+in-flight duplicates (retryable with backoff, and also returned on
+`/v2/sales-invoices` parameter mismatches after `422`).
 
 ### Query state
 
