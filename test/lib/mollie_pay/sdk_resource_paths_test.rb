@@ -24,5 +24,22 @@ module MolliePay
         #{offenders.join("\n")}
       MESSAGE
     end
+
+    test "Mollie::Base subclasses in this repo overriding resource_name also override embedded_resource_name" do
+      root_prefix = "#{MolliePay::Engine.root}/"
+      offenders = ObjectSpace.each_object(Class).select do |klass|
+        klass < Mollie::Base &&
+          klass.singleton_class.instance_methods(false).include?(:resource_name) &&
+          klass.method(:resource_name).source_location&.first&.start_with?(root_prefix) &&
+          !klass.singleton_class.instance_methods(false).include?(:embedded_resource_name)
+      end
+
+      assert_empty offenders, <<~MESSAGE
+        Mollie::Base defines `alias_method :embedded_resource_name, :resource_name` on the superclass,
+        so overriding `self.resource_name` leaves `embedded_resource_name` returning the default class name
+        and causes `Mollie::List` to silently return `[]`. Override `self.embedded_resource_name` too:
+        #{offenders.map(&:name).join("\n")}
+      MESSAGE
+    end
   end
 end
