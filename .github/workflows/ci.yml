@@ -67,3 +67,27 @@ jobs:
           name: screenshots
           path: ${{ github.workspace }}/tmp/screenshots
           if-no-files-found: ignore
+
+  # Wave 0 Ruby 4.1 readiness. Preview failures must not block merge.
+  test-ruby-4-1-preview:
+    name: test (Ruby 4.1.0-preview2)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.1.0-preview2"
+          # Gemfile.lock still pins Bundler 4.0.8, which references
+          # Pathname::SEPARATOR_PAT and cannot install this gem on Ruby 4.1.
+          # Use the Bundler that ships with the preview so this leg can run tests.
+          bundler: default
+          bundler-cache: true
+
+      - name: Run tests
+        env:
+          RAILS_ENV: test
+        run: bin/rails db:test:prepare && bin/rails test
