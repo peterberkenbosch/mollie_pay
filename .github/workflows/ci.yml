@@ -81,11 +81,17 @@ jobs:
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: "4.1.0-preview2"
-          # Gemfile.lock still pins Bundler 4.0.8, which references
-          # Pathname::SEPARATOR_PAT and cannot install this gem on Ruby 4.1.
-          # Use the Bundler that ships with the preview so this leg can run tests.
           bundler: default
-          bundler-cache: true
+
+      - name: Install gems
+        run: |
+          # Gemfile.lock pins Bundler 4.0.8, which cannot install this gem on
+          # Ruby 4.1. Keep the preview Bundler, and allow an unfrozen install
+          # so Bundler can compile nokogiri and sqlite3 from source. Those
+          # gems do not yet ship native builds for Ruby 4.1, and the source
+          # builds need mini_portile2, which the lockfile does not record.
+          bundle config set --local version system
+          bundle install
 
       - name: Run tests
         env:
