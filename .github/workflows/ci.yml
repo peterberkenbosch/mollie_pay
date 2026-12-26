@@ -68,11 +68,9 @@ jobs:
           path: ${{ github.workspace }}/tmp/screenshots
           if-no-files-found: ignore
 
-  # Wave 0 Ruby 4.1 readiness. Preview failures must not block merge.
-  test-ruby-4-1-preview:
-    name: test (Ruby 4.1.0-preview2)
+  test-ruby-4-1:
+    name: test (Ruby 4.1.0)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -80,18 +78,8 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "4.1.0-preview2"
-          bundler: default
-
-      - name: Install gems
-        run: |
-          # Gemfile.lock pins Bundler 4.0.8, which cannot install this gem on
-          # Ruby 4.1. Keep the preview Bundler, and allow an unfrozen install
-          # so Bundler can compile nokogiri and sqlite3 from source. Those
-          # gems do not yet ship native builds for Ruby 4.1, and the source
-          # builds need mini_portile2, which the lockfile does not record.
-          bundle config set --local version system
-          bundle install
+          ruby-version: "4.1.0"
+          bundler-cache: true
 
       - name: Run tests
         env:
